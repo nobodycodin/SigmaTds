@@ -19,23 +19,20 @@ end
 
 local function makeStubWindow()
     local noop = function() end
-    local labelStub = {SetTitle = noop}
-    local sliderStub = {SetMax = noop, SetMin = noop, SetValue = noop}
-    local dropdownStub = {Clear = noop, Add = noop}
-    local sectionStub = {
-        Toggle = noop, Button = noop, Textbox = noop,
-        Dropdown = function() return dropdownStub end,
-        Slider = function() return sliderStub end,
-        Label = function() return labelStub end,
-    }
-    local tabStub = {
-        Section = function() return sectionStub end,
-        CreateLogger = function() return {Log = noop} end,
-    }
-    return {
-        Notify = noop, Dialog = noop, Line = noop,
-        Tab = function() return tabStub end,
-    }
+    local function makeStubElement()
+        local el = {}
+        local meta = {
+            __index = function(t, k)
+                if k == "SetTitle" or k == "SetMax" or k == "SetMin" or k == "SetValue" or k == "Clear" or k == "Add" then
+                    return noop
+                end
+                return function() return makeStubElement() end
+            end,
+            __call = function(t, ...) return makeStubElement() end
+        }
+        return setmetatable(el, meta)
+    end
+    return makeStubElement()
 end
 
 local Library
@@ -125,20 +122,10 @@ local DefaultSettings = {
     AutoUpgradeEnabled = false, AutoUpgradeTower = "None", AutoUpgradeStrategy = "None",
 }
 
--- ============================================================
--- LOADER MODE: FORCE RESET ALL SETTINGS TO DEFAULTS
--- ============================================================
--- In Loader Mode, any setting NOT explicitly set by the recorder via
--- getgenv() is forced to its default. This makes the "Settings" block
--- in the recorder fully authoritative.
 if LoaderMode then
     for key, defaultVal in pairs(DefaultSettings) do
-        if getgenv()[key] == nil then
-            getgenv()[key] = defaultVal
-        end
+        if getgenv()[key] == nil then getgenv()[key] = defaultVal end
     end
-    -- In particular, force these dangerous "always on" defaults to safe values
-    -- unless the recorder explicitly set them.
     if getgenv().AutoRejoin == nil then getgenv().AutoRejoin = false end
     if getgenv().HideUsername == nil then getgenv().HideUsername = false end
 end
@@ -318,8 +305,6 @@ local function Apply3dRendering()
     end
 end
 
--- In Loader Mode: skip LoadSettings() (so the saved JSON can't override the recorder)
--- and force globals to defaults where not set.
 if not LoaderMode then
     LoadSettings()
 else
@@ -733,10 +718,6 @@ else
     })
 end
 
--- ============================================================
--- AUTO UPGRADE — helper functions
--- ============================================================
-
 local function GetUpgradeCost(towerModel)
     local rep = towerModel:FindFirstChild("TowerReplicator")
     if not rep then return math.huge end
@@ -833,9 +814,6 @@ local function StartAutoUpgrade()
     end)
 end
 
--- ============================================================
--- UI TABS
--- ============================================================
 local Automation = Window:Tab({Title = "Automation", Icon = "bot"})
 Automation:Section({Title = "Match Progression"})
 Automation:Toggle({Title = "Auto Rejoin", Desc = "Rejoins the gamemode after you've won", Value = Globals.AutoRejoin, Callback = function(v) SetSetting("AutoRejoin", v) end})
