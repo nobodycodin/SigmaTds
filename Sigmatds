@@ -1,44 +1,9 @@
 -- ============================================================
--- LOADER MODE DETECTION
+-- LOADER MODE DETECTION (FORCED OFF SO UI ALWAYS SHOWS)
 -- ============================================================
-local LoaderMode = getgenv().HL_LoaderMode
-if LoaderMode == nil then
-    if getgenv().HL_RecorderMode == true then
-        LoaderMode = true
-    else
-        local autoKeys = {"AutoDJ", "AutoMercenary", "AutoGatling", "AutoChain", "AutoNecro",
-                          "AutoMilitary", "AutoSkip", "AutoReady", "AutoUpgradeEnabled",
-                          "AutoOpenCrates", "AutoPremium", "AutoPickups", "ClaimRewards",
-                          "SellFarms", "TimeScaleEnabled", "AntiLag"}
-        for _, k in ipairs(autoKeys) do
-            if getgenv()[k] == true then LoaderMode = true; break end
-        end
-        if LoaderMode == nil then LoaderMode = false end
-    end
-end
+local LoaderMode = false
 
-local function makeStubWindow()
-    local noop = function() end
-    local function makeStubElement()
-        local el = {}
-        local meta = {
-            __index = function(t, k)
-                if k == "SetTitle" or k == "SetMax" or k == "SetMin" or k == "SetValue" or k == "Clear" or k == "Add" then
-                    return noop
-                end
-                return function() return makeStubElement() end
-            end,
-            __call = function(t, ...) return makeStubElement() end
-        }
-        return setmetatable(el, meta)
-    end
-    return makeStubElement()
-end
-
-local Library
-if not LoaderMode then
-    Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/library-heaven/refs/heads/main/library.lua"))()
-end
+local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/library-heaven/refs/heads/main/library.lua"))()
 
 local Globals = getgenv()
 local Players = game:GetService("Players")
@@ -121,14 +86,6 @@ local DefaultSettings = {
     HideUsername = true, StreamerName = "", tagName = "None", Modifiers = {},
     AutoUpgradeEnabled = false, AutoUpgradeTower = "None", AutoUpgradeStrategy = "None",
 }
-
-if LoaderMode then
-    for key, defaultVal in pairs(DefaultSettings) do
-        if getgenv()[key] == nil then getgenv()[key] = defaultVal end
-    end
-    if getgenv().AutoRejoin == nil then getgenv().AutoRejoin = false end
-    if getgenv().HideUsername == nil then getgenv().HideUsername = false end
-end
 
 local TimeScaleValues = {0.5, 1, 1.5, 2}
 
@@ -305,20 +262,11 @@ local function Apply3dRendering()
     end
 end
 
-if not LoaderMode then
-    LoadSettings()
-else
-    for key, defaultVal in pairs(DefaultSettings) do
-        if Globals[key] == nil then Globals[key] = defaultVal end
-    end
-end
-
+LoadSettings()
 Globals.TimeScaleValue = CoerceTimeScaleValue(Globals.TimeScaleValue, 2)
 Apply3dRendering()
-if not LoaderMode then
-    Globals.HideUsername = true
-    SetSetting("HideUsername", true)
-end
+Globals.HideUsername = true
+SetSetting("HideUsername", true)
 
 local isTagChangerRunning = false
 local tagChangerConn = nil
@@ -708,15 +656,10 @@ local function StartEasyMode()
     end)
 end
 
-local Window
-if LoaderMode then
-    Window = makeStubWindow()
-else
-    Window = Library:Window({
-        Title = "Heavens Leak", Desc = "your #1 hub", Theme = "Default", Icon = 99432006374500,
-        Config = {Keybind = Enum.KeyCode.LeftControl, Size = UDim2.new(0, 500, 0, 400)}
-    })
-end
+local Window = Library:Window({
+    Title = "Heavens Leak", Desc = "your #1 hub", Theme = "Default", Icon = 99432006374500,
+    Config = {Keybind = Enum.KeyCode.LeftControl, Size = UDim2.new(0, 500, 0, 400)}
+})
 
 local function GetUpgradeCost(towerModel)
     local rep = towerModel:FindFirstChild("TowerReplicator")
