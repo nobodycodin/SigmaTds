@@ -1574,10 +1574,12 @@ function TDS:Mode(difficulty, code)
     if not IsMobile then if code and code ~= "" then targetCode = code elseif Globals.PrivateCode then targetCode = Globals.PrivateCode end end
     self.PrivateCode = tostring(targetCode)
     if GameState ~= "LOBBY" then return false end
+    
     if targetCode ~= "" and not MarketplaceService:UserOwnsGamePassAsync(LocalPlayer.UserId, 10518590) then
         local ServerType = game:GetService('RobloxReplicatedStorage').GetServerType:InvokeServer()
         if ServerType ~= "VIPServer" then game:GetService("ExperienceService"):LaunchExperience({placeId = game.PlaceId, linkCode = tostring(targetCode)}); return true end
     end
+
     if difficulty == "Trial" then
         local Elevators = workspace:WaitForChild("TrialElevators")
         local Network = ReplicatedStorage:WaitForChild("Network")
@@ -1593,6 +1595,7 @@ function TDS:Mode(difficulty, code)
             return true
         end
     end
+
     local LobbyHud = PlayerGui:WaitForChild("ReactLobbyHud", 30)
     local frame = LobbyHud and LobbyHud:WaitForChild("Frame", 30)
     local MatchMaking = frame and frame:WaitForChild("matchmaking", 30)
@@ -1603,8 +1606,12 @@ function TDS:Mode(difficulty, code)
             local ok, result = pcall(function()
                 local mode = TDS.MatchmakingMap[difficulty]
                 local payload
-                if mode then payload = {mode = mode, count = 1}; if difficulty:match("Ducky") then payload.difficulty = difficulty:gsub("Ducky", "") end
-                else payload = {difficulty = difficulty, mode = "survival", count = 1} end
+                if mode then 
+                    payload = {mode = mode, count = 1}
+                    if difficulty:match("Ducky") then payload.difficulty = difficulty:gsub("Ducky", "") end
+                else 
+                    payload = {difficulty = difficulty, mode = "survival", count = 1} 
+                end
                 return remote:InvokeServer("Multiplayer", "v2:start", payload)
             end)
             if ok and CheckResOk(result) then success = true; res = result else task.wait(0.5) end
@@ -1672,12 +1679,72 @@ end
 
 function TDS:GameInfo(name, list)
     if GameState ~= "GAME" then return false end
-    local VoteGui = PlayerGui:WaitForChild("ReactGameIntermission", 30)
-    if not (VoteGui and VoteGui.Enabled and VoteGui:WaitForChild("Frame", 5)) then return end
-    CastModifierVote((list and next(list)) and list or Globals.Modifiers)
-    if MarketplaceService:UserOwnsGamePassAsync(LocalPlayer.UserId, 10518590) or game:GetService("ReplicatedStorage").StateReplicators.GameStateReplicator:GetAttribute("IsPrivateServer") == true then
-        SelectMapOverride(name, "vip"); Logger:Log("Selected map: " .. name); repeat task.wait(1) until PlayerGui:FindFirstChild("ReactUniversalHotbar"); return true
-    else Logger:Log("Map '" .. name .. "' not available via override, rejoining..."); SmartTeleportToLobby(); repeat task.wait(9999) until false end
+    
+    local VoteGui = PlayerGui:WaitForChild("ReactGameIntermission", 60)
+    if not VoteGui then return end
+    
+    local frame = VoteGui:WaitForChild("Frame", 30)
+    repeat task.wait(0.5) until VoteGui.Enabled and frame.Visible
+
+    local modifiers = (list and next(list)) and list or Globals.Modifiers
+    CastModifierVote(modifiers)
+    
+    local isVip = MarketplaceService:UserOwnsGamePassAsync(LocalPlayer.UserId, 10518590) or game:GetService("ReplicatedStorage").StateReplicators.GameStateReplicator:GetAttribute("IsPrivateServer") == true
+    
+    if isVip then
+        SelectMapOverride(name, "vip")
+        Logger:Log("Selected map via VIP: " .. name)
+        repeat task.wait(1) until PlayerGui:FindFirstChild("ReactUniversalHotbar")
+        return true
+    else
+        Logger:Log("Waiting for map '" .. name .. "' to appear for public vote...")
+        
+        local hasVoted = false
+        local timeout = os.clock() + 60 
+        
+        repeat
+            task.wait(1)
+            local inter = PlayerGui:FindFirstChild("ReactGameIntermission")
+            local vetoText = ""
+            if inter and inter:FindFirstChild("Frame") and inter.Frame:FindFirstChild("buttons") and inter.Frame.buttons:FindFirstChild("veto") then
+                local VetoValue = inter.Frame.buttons.veto:FindFirstChild("value")
+                if VetoValue then vetoText = VetoValue.Text end
+            end
+            
+            local found = false
+            for _, g in ipairs(workspace:GetDescendants()) do
+                if g:IsA("SurfaceGui") and g.Name == "MapDisplay" then
+                    local t = g:FindFirstChild("Title")
+                    if t and t.Text == name then found = true; break end
+                end
+            end
+            
+            if found and not hasVoted then
+                CastMapVote(name, Vector3.new(12.59, 10.64, 52.01))
+                hasVoted = true
+                break
+            end
+            
+            if not hasVoted and vetoText ~= "" and vetoText:find("Veto") then
+                local currentStr, totalStr = vetoText:match("(%d+)/(%d+)")
+                local current, total = tonumber(currentStr), tonumber(totalStr)
+                if total and current and total > 0 and current == 0 then
+                    RemoteEvent:FireServer("LobbyVoting", "Veto")
+                end
+            end
+        until found or os.clock() > timeout
+
+        if hasVoted then
+            Logger:Log("Voted for map: " .. name)
+            LobbyReadyUp()
+        else
+            Logger:Log("Failed to find map: " .. name .. ", readying up anyway.")
+            LobbyReadyUp()
+        end
+        
+        repeat task.wait(1) until PlayerGui:FindFirstChild("ReactUniversalHotbar")
+        return true
+    end
 end
 
 function TDS:UnlockTimeScale() UnlockSpeedTickets() end
