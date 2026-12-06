@@ -68,6 +68,59 @@ local MercMarker = nil
 local CurrentEquippedTowers = {"None"}
 local SelectedTower = nil
 
+-- ============================================================
+-- AUTO RESTART CORE (BASE HEALTH WATCHER)
+-- ============================================================
+local baseHealthWasDown = false
+local baseHealthRestartSerial = 0
+local lastBaseHealthDownAt = 0
+local lastBaseHealthRestoredAt = 0
+
+local AUTO_RERUN_TIMEOUT = 30
+local AUTO_RESPAWN_POLL = 0.5
+local HEALTH_RESTART_RECENT_WINDOW = 15
+
+local function waitForHealthRestart(timeout)
+    timeout = timeout or AUTO_RERUN_TIMEOUT
+    if lastBaseHealthRestoredAt > 0 and tick() - lastBaseHealthRestoredAt <= HEALTH_RESTART_RECENT_WINDOW then
+        return true, "health-recent"
+    end
+    local startSerial = baseHealthRestartSerial
+    local startTick = tick()
+    while tick() - startTick < timeout do
+        if baseHealthRestartSerial > startSerial then return true, "health" end
+        task.wait(AUTO_RESPAWN_POLL)
+    end
+    return false, "timeout"
+end
+
+local function watchBaseHealth()
+    task.spawn(function()
+        while true do
+            task.wait(1)
+            local state = workspace:FindFirstChild("State")
+            local baseHealth = state and state:FindFirstChild("BaseHealth")
+            if baseHealth and baseHealth:IsA("ValueBase") then
+                local health = baseHealth.Value
+                if health <= 0 then
+                    if not baseHealthWasDown then
+                        baseHealthWasDown = true
+                        lastBaseHealthDownAt = tick()
+                    end
+                else
+                    if baseHealthWasDown then
+                        baseHealthWasDown = false
+                        lastBaseHealthRestoredAt = tick()
+                        baseHealthRestartSerial = baseHealthRestartSerial + 1
+                    end
+                end
+            end
+        end
+    end)
+end
+watchBaseHealth()
+-- ============================================================
+
 local AllModifiers = {
     "HiddenEnemies", "Glass", "ExplodingEnemies", "Limitation",
     "Committed", "HealthyEnemies", "Fog", "FlyingEnemies",
@@ -759,7 +812,7 @@ end
 
 local Automation = Window:Tab({Title = "Automation", Icon = "bot"})
 Automation:Section({Title = "Match Progression"})
-Automation:Toggle({Title = "Auto Rejoin", Desc = "Rejoins the gamemode after you've won", Value = Globals.AutoRejoin, Callback = function(v) SetSetting("AutoRejoin", v) end})
+Automation:Toggle({Title = "Auto Rejoin (Win) / Restart (Loss)", Desc = "Rejoins on win, restarts internally on loss", Value = Globals.AutoRejoin, Callback = function(v) SetSetting("AutoRejoin", v) end})
 
 if not IsMobile then
     Automation:Textbox({
@@ -1219,7 +1272,9 @@ local function GetAllRewards()
             if tonumber(item.Name) then
                 local IconId = "0"
                 local img = item:FindFirstChildWhichIsA("ImageLabel", true)
-                if img then IconId = img.Image:match("%d+") or "0" end
+                if img and img.Image then 
+                    IconId = img.Image:match("%d+") or "0" 
+                end
 
                 for _, child in ipairs(item:GetDescendants()) do
                     if child:IsA("TextLabel") then
@@ -1265,6 +1320,17 @@ local function RejoinMatch()
     return res
 end
 
+local function RestartMatch()
+    local remote = game:GetService("ReplicatedStorage"):WaitForChild("RemoteFunction")
+    pcall(function() 
+        remote:InvokeServer("Multiplayer", "v2:restart") 
+    end)
+    task.wait(2)
+    pcall(function() 
+        remote:InvokeServer("Voting", "Skip") 
+    end)
+end
+
 local function HandlePostMatch()
     local UiRoot
     repeat
@@ -1275,12 +1341,22 @@ local function HandlePostMatch()
         local RewardsScreen = gameOver and gameOver:FindFirstChild("RewardsScreen")
         UiRoot = RewardsScreen and RewardsScreen:FindFirstChild("RewardsSection")
     until UiRoot
-    if not UiRoot then return RejoinMatch() end
+    if not UiRoot then return end
     task.wait(1)
     local match = GetAllRewards()
     CommitRoundDelta(match)
+    
     if not Globals.AutoRejoin then return end
-    if not Globals.SendWebhook then RejoinMatch(); return end
+    
+    if not Globals.SendWebhook then 
+        if match.Status == "WIN" then
+            RejoinMatch()
+        else
+            RestartMatch()
+        end
+        return 
+    end
+    
     local BonusString = "_No bonus rewards found._"
     if #match.Others > 0 then BonusString = ""; for _, res in ipairs(match.Others) do BonusString = BonusString .. "🎁 **" .. res.Amount .. " " .. res.Name .. "**\n" end end
     local PostData = {
@@ -1298,8 +1374,12 @@ local function HandlePostMatch()
     }
     pcall(function() SendRequest({Url = Globals.WebhookURL, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode(PostData)}) end)
     task.wait(1.5)
-    RejoinMatch()
-    task.wait(9e9)
+    
+    if match.Status == "WIN" then
+        RejoinMatch()
+    else
+        RestartMatch()
+    end
 end
 
 local function MatchReadyUp()
