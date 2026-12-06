@@ -1724,6 +1724,7 @@ function TDS:GameInfo(name, list)
         
         local hasVoted = false
         local timeout = os.clock() + 60 
+        local outOfVetos = false
         
         repeat
             task.wait(1)
@@ -1751,23 +1752,27 @@ function TDS:GameInfo(name, list)
             if not hasVoted and vetoText ~= "" and vetoText:find("Veto") then
                 local currentStr, totalStr = vetoText:match("(%d+)/(%d+)")
                 local current, total = tonumber(currentStr), tonumber(totalStr)
-                if total and current and total > 0 and current == 0 then
-                    RemoteEvent:FireServer("LobbyVoting", "Veto")
+                if total and current then
+                    if current == total then
+                        outOfVetos = true
+                        break
+                    elseif current == 0 then
+                        RemoteEvent:FireServer("LobbyVoting", "Veto")
+                    end
                 end
             end
-        until found or os.clock() > timeout
+        until found or os.clock() > timeout or outOfVetos
 
         if hasVoted then
             Logger:Log("Voted for map: " .. name)
             LobbyReadyUp()
+            repeat task.wait(1) until PlayerGui:FindFirstChild("ReactUniversalHotbar")
+            return true
         else
-            Logger:Log("Failed to find map: " .. name .. ", rejoining to try again.")
+            Logger:Log("Map '" .. name .. "' not found (Vetos used or timeout). Rejoining to try again...")
             SmartTeleportToLobby()
             repeat task.wait(9999) until false
         end
-        
-        repeat task.wait(1) until PlayerGui:FindFirstChild("ReactUniversalHotbar")
-        return true
     end
 end
 
