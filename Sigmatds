@@ -1761,8 +1761,9 @@ function TDS:GameInfo(name, list)
             Logger:Log("Voted for map: " .. name)
             LobbyReadyUp()
         else
-            Logger:Log("Failed to find map: " .. name .. ", readying up anyway.")
-            LobbyReadyUp()
+            Logger:Log("Failed to find map: " .. name .. ", rejoining to try again.")
+            SmartTeleportToLobby()
+            repeat task.wait(9999) until false
         end
         
         repeat task.wait(1) until PlayerGui:FindFirstChild("ReactUniversalHotbar")
