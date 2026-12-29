@@ -733,18 +733,23 @@ local function IsRoundLive()
 end
 
 local function ReadWave()
-    local st = workspace:FindFirstChild("State")
-    local wave = st and st:FindFirstChild("Wave")
-    if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
-    local rs = ReplicatedStorage:FindFirstChild("State")
-    wave = rs and rs:FindFirstChild("Wave")
-    if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
-    local hud = PlayerGui:FindFirstChild("ReactGameTopGameDisplay")
-    local frame = hud and hud:FindFirstChild("Frame")
-    local waveF = frame and frame:FindFirstChild("wave")
-    local cont = waveF and waveF:FindFirstChild("container")
-    local val = cont and cont:FindFirstChild("value")
-    if val then return tonumber(val.Text:match("(%d+)")) end
+    -- fully trapped: a weird GUI node here would've killed the looper thread
+    local ok, result = pcall(function()
+        local st = workspace:FindFirstChild("State")
+        local wave = st and st:FindFirstChild("Wave")
+        if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
+        local rs = ReplicatedStorage:FindFirstChild("State")
+        wave = rs and rs:FindFirstChild("Wave")
+        if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
+        local hud = PlayerGui:FindFirstChild("ReactGameTopGameDisplay")
+        local frame = hud and hud:FindFirstChild("Frame")
+        local waveF = frame and frame:FindFirstChild("wave")
+        local cont = waveF and waveF:FindFirstChild("container")
+        local val = cont and cont:FindFirstChild("value")
+        if val and val:IsA("TextLabel") then return tonumber(val.Text:match("(%d+)")) end
+        return nil
+    end)
+    if ok then return result end
     return nil
 end
 
@@ -768,7 +773,7 @@ _G.HL_RegisterRoundMacro = function(name, fn) return TDS:RegisterRoundMacro(name
 local function RunMacroRound(serial)
     ResetRoundState()
     HL_Log("replaying macros for round #" .. serial)
-    HL_Notify({Title = "Heavens Leak", Desc = "Macro loop — round #" .. serial, Time = 3})
+    HL_Notify({Title = "Heavens Leak", Desc = "Macro loop - round #" .. serial, Time = 3})
 
     local ok, err = pcall(function()
         local fn = loadstring(MacroSourceCache)
