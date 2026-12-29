@@ -1321,13 +1321,15 @@ local function RejoinMatch()
 end
 
 local function RestartMatch()
-    local remote = game:GetService("ReplicatedStorage"):WaitForChild("RemoteFunction")
-    pcall(function() 
-        remote:InvokeServer("Multiplayer", "v2:restart") 
+    -- FIXED: TeleportReconnect avoids the connection errors from TeleportService:Teleport
+    -- and keeps the autoexecute script running on the same server.
+    pcall(function()
+        TeleportService:TeleportReconnect()
     end)
-    task.wait(2)
-    pcall(function() 
-        remote:InvokeServer("Voting", "Skip") 
+    task.wait(3)
+    -- Fallback: if TeleportReconnect doesn't fire, try a vote skip to nudge the server
+    pcall(function()
+        RemoteFunc:InvokeServer("Voting", "Skip")
     end)
 end
 
@@ -1891,12 +1893,21 @@ local function StartAutoPremium()
     end)
 end
 
+-- ============================================================
+-- AUTO PICKUPS — FIXED FOR ReplicatedStorage.Assets.ItemPickups
+-- ============================================================
 local function StartAutoPickups()
     if AutoPickupsRunning or not Globals.AutoPickups then return end
     AutoPickupsRunning = true
     task.spawn(function()
         while Globals.AutoPickups do
-            local folder = workspace:FindFirstChild("Pickups")
+            -- FIXED: Pickups are now under ReplicatedStorage.Assets.ItemPickups
+            local assets = ReplicatedStorage:FindFirstChild("Assets")
+            local folder = assets and assets:FindFirstChild("ItemPickups")
+            if not folder then
+                -- Fallback to old location in case TDS reverts
+                folder = workspace:FindFirstChild("Pickups")
+            end
             local hrp = GetRoot()
             if folder and hrp then
                 local char = hrp.Parent; local humanoid = char and char:FindFirstChildOfClass("Humanoid")
@@ -1920,12 +1931,16 @@ local function StartAutoPickups()
                     end
                     return MoveDirect(TargetPos)
                 end
-                for _, item in ipairs(folder:GetChildren()) do
+                -- FIXED: Iterate all descendants of ItemPickups, not just direct children
+                for _, item in ipairs(folder:GetDescendants()) do
                     if not Globals.AutoPickups then break end
-                    if item:IsA("MeshPart") and (item.Name == "Bunz" or item.Name == "Lorebook" or item.Name == "SnowCharm") then
-                        if not IsVoidCharm(item) then
-                            if Globals.PickupMethod == "Instant" then hrp.CFrame = item.CFrame * CFrame.new(0, 3, 0); task.wait(0.2); task.wait(0.3)
-                            else MoveToPos(item.Position + Vector3.new(0, 3, 0)); task.wait(0.2); task.wait(0.3) end
+                    if item:IsA("BasePart") then
+                        local nm = item.Name
+                        if nm == "Bunz" or nm == "Lorebook" or nm == "SnowCharm" or nm:lower():find("pickup") then
+                            if not IsVoidCharm(item) then
+                                if Globals.PickupMethod == "Instant" then hrp.CFrame = item.CFrame * CFrame.new(0, 3, 0); task.wait(0.2); task.wait(0.3)
+                                else MoveToPos(item.Position + Vector3.new(0, 3, 0)); task.wait(0.2); task.wait(0.3) end
+                            end
                         end
                     end
                 end
@@ -1936,6 +1951,9 @@ local function StartAutoPickups()
     end)
 end
 
+-- ============================================================
+-- AUTO SKIP — FIXED TO 0.2 SECONDS
+-- ============================================================
 local function StartAutoSkip()
     if AutoSkipRunning or not Globals.AutoSkip then return end
     AutoSkipRunning = true
@@ -1943,7 +1961,7 @@ local function StartAutoSkip()
         while Globals.AutoSkip do
             local SkipVisible = PlayerGui:FindFirstChild("ReactOverridesVote") and PlayerGui.ReactOverridesVote:FindFirstChild("Frame") and PlayerGui.ReactOverridesVote.Frame:FindFirstChild("votes") and PlayerGui.ReactOverridesVote.Frame.votes:FindFirstChild("vote")
             if SkipVisible and SkipVisible.Position == UDim2.new(0.5, 0, 0.5, 0) then RunVoteSkip() end
-            task.wait(1)
+            task.wait(0.2) -- FIXED: 0.2s poll instead of 1s
         end
         AutoSkipRunning = false
     end)
