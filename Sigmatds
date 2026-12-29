@@ -137,7 +137,7 @@ local DefaultSettings = {
     AutoPickups = false, ClaimRewards = false, SendWebhook = false, NoRecoil = false,
     SellFarmsWave = 1, WebhookURL = "", PickupMethod = "Pathfinding", StreamerMode = false,
     HideUsername = true, StreamerName = "", tagName = "None", Modifiers = {},
-    AutoUpgradeEnabled = false, AutoUpgradeTower = "None", AutoUpgradeStrategy = "None", MacroURL = "",
+    AutoUpgradeEnabled = false, AutoUpgradeTower = "None", AutoUpgradeStrategy = "None",
 }
 
 local TimeScaleValues = {0.5, 1, 1.5, 2}
@@ -690,216 +690,21 @@ local function StartAutoReady()
     end)
 end
 
--- ============================================================
--- MACRO RELAUNCH CORE (ROUND LOOPER)
--- the old StartEasyMode never looped anything: its exit check read a
--- GameState frozen at script load plus game:IsLoaded() which never
--- flips back, so EasyModeRunning welded itself true and nothing ever
--- relaunched. this core watches the round LIVE (rewards screen edges
--- + wave-regression so silent v2:restarts get caught), wipes stale
--- tower refs, and replays the macro from the top on every new round.
--- ============================================================
-
-local MACRO_SOURCE = "https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Strategies/Easy.lua"
-local MACRO_BOOT_GRACE = 4
-
-local StartEasyMode -- forward declaration; assigned below, toggle + master loop call it
-
-local RoundSerial = 0
-local MacroSourceCache = nil
-local RegisteredMacros = {}
-
-local function HL_Notify(cfg) if _G.HL_Notify then pcall(_G.HL_Notify, cfg) end end
-local function HL_Log(msg)
-    print("[Heavens Leak/Macro] " .. tostring(msg))
-    if _G.HL_Log then pcall(_G.HL_Log, msg) end
-end
-
-local function IsRoundOver()
-    local rewards = PlayerGui:FindFirstChild("ReactGameNewRewards")
-    if not rewards then return false end
-    local frame = rewards:FindFirstChild("Frame")
-    local gameOver = frame and frame:FindFirstChild("gameOver")
-    local screen = gameOver and gameOver:FindFirstChild("RewardsScreen")
-    return screen ~= nil and screen:FindFirstChild("RewardsSection") ~= nil
-end
-
-local function IsRoundLive()
-    if PlayerGui:FindFirstChild("ReactLobbyHud") then return false end
-    if not PlayerGui:FindFirstChild("ReactUniversalHotbar") then return false end
-    if not workspace:FindFirstChild("Map") then return false end
-    return not IsRoundOver()
-end
-
-local function ReadWave()
-    local ok, result = pcall(function()
-        local st = workspace:FindFirstChild("State")
-        local wave = st and st:FindFirstChild("Wave")
-        if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
-        local rs = ReplicatedStorage:FindFirstChild("State")
-        wave = rs and rs:FindFirstChild("Wave")
-        if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
-        local hud = PlayerGui:FindFirstChild("ReactGameTopGameDisplay")
-        local frame = hud and hud:FindFirstChild("Frame")
-        local waveF = frame and frame:FindFirstChild("wave")
-        local cont = waveF and waveF:FindFirstChild("container")
-        local val = cont and cont:FindFirstChild("value")
-        if val and val:IsA("TextLabel") then return tonumber(val.Text:match("(%d+)")) end
-        return nil
-    end)
-    if ok then return result end
-    return nil
-end
-
-local function ResetRoundState()
-    -- wipe in place so TDS["placed_towers"] / shared.TDSTable stay in sync
-    for i = #TDS.PlacedTowers, 1, -1 do TDS.PlacedTowers[i] = nil end
-    TDS.LastVoteSkipTarget = 0
-    for model in pairs(TowerFailCount) do TowerFailCount[model] = nil end
-    for model in pairs(TowerSkipUntil) do TowerSkipUntil[model] = nil end
-end
-
--- strips a macro's own hub-bootstrap line so replaying it reuses THIS
--- live hub instead of booting a second one on top of it
-local function PatchMacroSource(src)
-    if type(src) ~= "string" then return nil end
-    local patched = src:gsub('local TDS%s*=%s*loadstring%(game:HttpGet%([^)]*%)%)%(%)', "local TDS = shared.TDSTable")
-    if patched == src then
-        patched = src:gsub('loadstring%(game:HttpGet%("https://raw%.githubusercontent%.com/nobodycodin/SigmaTds[^"]*"%)%)%(%)', "shared.TDSTable")
-    end
-    if patched:find("nobodycodin/SigmaTds", 1, true) then
-        HL_Log("macro still contains its own hub bootstrap (patch failed) - refusing to replay it")
-        return nil
-    end
-    return patched
-end
-
--- external macros / recorded strat players hook in here:
--- TDS:RegisterRoundMacro("name", function(serial) ... end)
--- registering AUTO-STARTS the round looper - no toggles needed
-local LooperWanted -- forward declared, defined just above StartEasyMode
-function TDS:RegisterRoundMacro(name, fn)
-    if type(fn) ~= "function" then return false end
-    RegisteredMacros[tostring(name)] = fn
-    if not EasyModeRunning and LooperWanted and LooperWanted() then StartEasyMode() end
-    return true
-end
-_G.HL_RegisterRoundMacro = function(name, fn) return TDS:RegisterRoundMacro(name, fn) end
-
-local function RunMacroRound(serial)
-    ResetRoundState()
-    HL_Log("replaying macros for round #" .. serial)
-    HL_Notify({Title = "Heavens Leak", Desc = "Macro loop - round #" .. serial, Time = 3})
-
-    if MacroSourceCache then
-        local ok, err = pcall(function()
-            local fn = loadstring(MacroSourceCache)
-            if fn then fn() end
-        end)
-        if not ok then HL_Log("strategy crashed: " .. tostring(err)) end
-    end
-
-    for name, fn in pairs(RegisteredMacros) do
-        local ok2, err2 = pcall(fn, serial)
-        if not ok2 then HL_Log("macro '" .. name .. "' crashed: " .. tostring(err2)) end
-    end
-end
-
--- source resolver: custom URL/file first, built-in Easy.lua second
--- (Easy.lua is DEAD - the DuxiiT repo wiped it, 404 - so point the
--- custom field at your own hosted macro, e.g. your repo's raw URL)
-local function ResolveMacroSource()
-    local custom = type(Globals.MacroURL) == "string" and Globals.MacroURL or ""
-    if custom ~= "" then
-        if isfile and readfile and isfile(custom) then
-            local okF, data = pcall(readfile, custom)
-            if okF and type(data) == "string" and #data > 64 then return PatchMacroSource(data), "file:" .. custom end
-        end
-        local ok, res = pcall(function() return game:HttpGet(custom) end)
-        if ok and type(res) == "string" and #res > 64 and not res:match("^%s*404") then return PatchMacroSource(res), custom end
-    end
-    local ok, res = pcall(function() return game:HttpGet(MACRO_SOURCE) end)
-    if ok and type(res) == "string" and #res > 64 and not res:match("^%s*404") then return res, MACRO_SOURCE end
-    return nil
-end
-
-LooperWanted = function()
-    if Globals.Easy == true then return true end
-    if next(RegisteredMacros) ~= nil then return true end
-    if type(Globals.MacroURL) == "string" and Globals.MacroURL ~= "" then return true end
-    return false
-end
-
-StartEasyMode = function()
-    if EasyModeRunning or not LooperWanted() then return end
+local function StartEasyMode()
+    if EasyModeRunning or not Globals.Easy then return end
     EasyModeRunning = true
     task.spawn(function()
-        while not (TDS and TDS.Loadout) do task.wait(0.25) end
-
-        local MacroCacheURL, lastCustomTried, deadNotified = nil, nil, false
-        while LooperWanted() and not MacroSourceCache and not next(RegisteredMacros) do
-            MacroSourceCache, MacroCacheURL = ResolveMacroSource()
-            if not MacroSourceCache then
-                if not deadNotified then
-                    deadNotified = true
-                    HL_Log("macro source DEAD - set a Custom Macro URL in the Strategies tab (host your macro raw on github)")
-                    HL_Notify({Title = "Heavens Leak", Desc = "No macro source - set Custom Macro URL in Strategies tab", Time = 10, Type = "warning"})
-                end
-                task.wait(5)
-            end
+        local content = nil
+        while Globals.Easy and content == nil do
+            local success, res = pcall(function() return game:HttpGet("https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Strategies/Easy.lua") end)
+            if success and type(res) == "string" then content = res else task.wait(1) end
         end
-        if not MacroSourceCache and next(RegisteredMacros) == nil then EasyModeRunning = false; return end
-
-        -- seed the wave tracker BEFORE the first run so a silent restart
-        -- mid-macro still reads as wave-regression when the run returns
-        local lastWave = ReadWave() or -1
-
-        -- first run mirrors the old looper: fire immediately
-        RoundSerial += 1
-        local playedSerial = RoundSerial
-        local ok, err = pcall(RunMacroRound, RoundSerial)
-        if not ok then HL_Log("first run crashed: " .. tostring(err)) end
-
-        local lastLive = IsRoundLive()
-
-        while LooperWanted() do
-            local live = IsRoundLive()
-
-            -- re-resolve if the user points the looper at a new macro
-            if type(Globals.MacroURL) == "string" and Globals.MacroURL ~= "" and Globals.MacroURL ~= lastCustomTried then
-                lastCustomTried = Globals.MacroURL
-                local src, url = ResolveMacroSource()
-                if src then MacroSourceCache, MacroCacheURL, deadNotified = src, url, false end
-            end
-
-            -- trigger 1: rewards screen closed / hotbar back = fresh round
-            if live and not lastLive then
-                RoundSerial += 1
-                lastWave = -1
-            end
-
-            -- trigger 2: silent v2:restart can skip the rewards screen -
-            -- the wave counter dropping backwards is the only tell
-            if live then
-                local wave = ReadWave()
-                if wave then
-                    if lastWave >= 0 and wave < lastWave then RoundSerial += 1 end
-                    lastWave = wave
-                end
-            end
-
-            -- one replay per detected round, after the map settles
-            if RoundSerial > playedSerial and live then
-                playedSerial = RoundSerial
-                task.wait(MACRO_BOOT_GRACE)
-                if not LooperWanted() then break end
-                local ok2, err2 = pcall(RunMacroRound, RoundSerial)
-                if not ok2 then HL_Log("replay crashed: " .. tostring(err2)) end
-            end
-
-            lastLive = live
-            task.wait(0.5)
+        if content then
+            while not (TDS and TDS.Loadout) do task.wait(0.5) end
+            local func = loadstring(content)
+            if func then pcall(func); Window:Notify({Title = "Heavens Leak", Desc = "Running...", Time = 3}) end
         end
+        repeat task.wait(2) until not Globals.Easy or (GameState == "GAME" and not game:IsLoaded())
         EasyModeRunning = false
     end)
 end
@@ -908,8 +713,6 @@ local Window = Library:Window({
     Title = "Heavens Leak", Desc = "your #1 hub", Theme = "Default", Icon = 99432006374500,
     Config = {Keybind = Enum.KeyCode.LeftControl, Size = UDim2.new(0, 500, 0, 400)}
 })
--- notify hook for the macro relaunch core (it sits above Window's scope)
-_G.HL_Notify = function(cfg) pcall(function() Window:Notify(cfg) end) end
 
 local function GetUpgradeCost(towerModel)
     local rep = towerModel:FindFirstChild("TowerReplicator")
@@ -1368,31 +1171,14 @@ Configuration:Button({
 local Strategies = Window:Tab({Title = "Strategies", Icon = "clipboard-list"})
 Strategies:Section({Title = "Survival Strategies"})
 Strategies:Toggle({
-    Title = "Easy Mode (Summer Castle)", Desc = "Old source is dead (404) - set a Custom Macro below", Value = Globals.Easy,
+    Title = "Easy Mode (Summer Castle)", Desc = "Requires: Normal Scout\nMap: Summer Castle", Value = Globals.Easy,
     Callback = function(v) Globals.Easy = v; SetSetting("Easy", v); if v then StartEasyMode() end end
-})
-Strategies:Textbox({
-    Title = "Custom Macro URL / File", Desc = "Replays automatically every match / restart",
-    Placeholder = "https://.../your-macro.lua or Strat.txt", Value = Globals.MacroURL or "", ClearTextOnFocus = false,
-    Callback = function(text)
-        SetSetting("MacroURL", text or "")
-        if text and text ~= "" and not EasyModeRunning then StartEasyMode() end
-    end
-})
-Strategies:Button({
-    Title = "Use Recorded Macro (Strat.txt)", Desc = "Points the looper at the Recorder's Strat.txt output",
-    Callback = function()
-        SetSetting("MacroURL", "Strat.txt")
-        if not EasyModeRunning then StartEasyMode() end
-        Window:Notify({Title = "Heavens Leak", Desc = "Macro source set to Strat.txt", Time = 3})
-    end
 })
 
 local Logger = Window:Tab({Title = "Logger", Icon = "terminal"})
 Logger = Logger:CreateLogger({Title = "STRATEGY LOGGER:", Size = UDim2.new(0, 330, 0, 300)})
-_G.HL_Log = function(msg) pcall(function() Logger:Log(tostring(msg)) end) end
 
-local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Sources/Recorder.lua"))()
+local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/SigmaTds/refs/heads/main/Recorder"))()
 RecorderInit({Window = Window, ReplicatedStorage = ReplicatedStorage, LocalPlayer = LocalPlayer, HttpService = HttpService, GameState = GameState, workspace = workspace})
 
 local Settings = Window:Tab({Title = "Settings", Icon = "settings"})
@@ -1534,15 +1320,11 @@ local function RejoinMatch()
     return res
 end
 
+-- FIXED: RestartMatch now actually triggers a rejoin so autoexecute replays the strategy from the top
 local function RestartMatch()
-    local remote = game:GetService("ReplicatedStorage"):WaitForChild("RemoteFunction")
-    pcall(function() 
-        remote:InvokeServer("Multiplayer", "v2:restart") 
-    end)
-    task.wait(2)
-    pcall(function() 
-        remote:InvokeServer("Voting", "Skip") 
-    end)
+    Logger:Log("RestartMatch: reconnecting to lobby to replay strategy...")
+    SmartTeleportToLobby()
+    task.wait(9e9)
 end
 
 local function HandlePostMatch()
@@ -2136,7 +1918,7 @@ local function StartAutoPickups()
                 end
                 for _, item in ipairs(folder:GetChildren()) do
                     if not Globals.AutoPickups then break end
-                    if item:IsA("MeshPart") and (item.Name == "Bunz" or item.Name == "Lorebook" or item.Name == "SnowCharm") then
+                    if item:IsA("MeshPart") and (item.Name == "Bunz" or item.Name == "Lorebook" or item.Name == "Ornament") then
                         if not IsVoidCharm(item) then
                             if Globals.PickupMethod == "Instant" then hrp.CFrame = item.CFrame * CFrame.new(0, 3, 0); task.wait(0.2); task.wait(0.3)
                             else MoveToPos(item.Position + Vector3.new(0, 3, 0)); task.wait(0.2); task.wait(0.3) end
@@ -2150,6 +1932,7 @@ local function StartAutoPickups()
     end)
 end
 
+-- FIXED: Auto Skip is now 0.5 seconds instead of 1 second
 local function StartAutoSkip()
     if AutoSkipRunning or not Globals.AutoSkip then return end
     AutoSkipRunning = true
@@ -2157,7 +1940,7 @@ local function StartAutoSkip()
         while Globals.AutoSkip do
             local SkipVisible = PlayerGui:FindFirstChild("ReactOverridesVote") and PlayerGui.ReactOverridesVote:FindFirstChild("Frame") and PlayerGui.ReactOverridesVote.Frame:FindFirstChild("votes") and PlayerGui.ReactOverridesVote.Frame.votes:FindFirstChild("vote")
             if SkipVisible and SkipVisible.Position == UDim2.new(0.5, 0, 0.5, 0) then RunVoteSkip() end
-            task.wait(1)
+            task.wait(0.5) -- FIXED: 0.5s poll
         end
         AutoSkipRunning = false
     end)
@@ -2370,7 +2153,7 @@ task.spawn(function()
         if Globals.AutoPremium and not AutoPremiumRunning then StartAutoPremium() end
         if Globals.AutoOpenCrates and not AutoOpenRunning then StartAutoOpenCrates() end
         if Globals.AutoReady and not AutoReadyRunning then StartAutoReady() end
-        if LooperWanted() and not EasyModeRunning then StartEasyMode() end
+        if Globals.Easy and not EasyModeRunning then StartEasyMode() end
         if Globals.AutoUpgradeEnabled and not AutoUpgradeRunning then StartAutoUpgrade() end
         task.wait(1)
     end
@@ -2393,4 +2176,4 @@ task.spawn(function()
     end
 end)
 
-return TDS
+return TDSeturn TDS
