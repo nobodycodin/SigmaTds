@@ -799,11 +799,14 @@ local function ResetRoundState()
     for model in pairs(TowerSkipUntil) do TowerSkipUntil[model] = nil end
 end
 
--- external macros / recorded strat players can hook in:
+-- external macros / recorded strat players hook in here:
 -- TDS:RegisterRoundMacro("name", function(serial) ... end)
+-- registering AUTO-STARTS the round looper — no toggles needed
+local LooperWanted -- forward declared, defined just above StartEasyMode
 function TDS:RegisterRoundMacro(name, fn)
     if type(fn) ~= "function" then return false end
     RegisteredMacros[tostring(name)] = fn
+    if not EasyModeRunning and LooperWanted and LooperWanted() then StartEasyMode() end
     return true
 end
 _G.HL_RegisterRoundMacro = function(name, fn) return TDS:RegisterRoundMacro(name, fn) end
@@ -813,11 +816,13 @@ local function RunMacroRound(serial)
     HL_Log("replaying macros for round #" .. serial)
     HL_Notify({Title = "Heavens Leak", Desc = "Macro loop - round #" .. serial, Time = 3})
 
-    local ok, err = pcall(function()
-        local fn = loadstring(MacroSourceCache)
-        if fn then fn() end
-    end)
-    if not ok then HL_Log("strategy crashed: " .. tostring(err)) end
+    if MacroSourceCache then
+        local ok, err = pcall(function()
+            local fn = loadstring(MacroSourceCache)
+            if fn then fn() end
+        end)
+        if not ok then HL_Log("strategy crashed: " .. tostring(err)) end
+    end
 
     for name, fn in pairs(RegisteredMacros) do
         local ok2, err2 = pcall(fn, serial)
@@ -825,8 +830,10 @@ local function RunMacroRound(serial)
     end
 end
 
+LooperWanted = function() return Globals.Easy == true or next(RegisteredMacros) ~= nil end
+
 StartEasyMode = function()
-    if EasyModeRunning or not Globals.Easy then return end
+    if EasyModeRunning or not LooperWanted() then return end
     EasyModeRunning = true
     task.spawn(function()
         while not (TDS and TDS.Loadout) do task.wait(0.25) end
@@ -850,7 +857,7 @@ StartEasyMode = function()
         end
 
         local MacroCacheURL, lastCustomTried, deadNotified = nil, nil, false
-        while Globals.Easy and not MacroSourceCache do
+        while LooperWanted() and not MacroSourceCache and not next(RegisteredMacros) do
             MacroSourceCache, MacroCacheURL = ResolveMacroSource()
             if not MacroSourceCache then
                 if not deadNotified then
@@ -861,7 +868,7 @@ StartEasyMode = function()
                 task.wait(5)
             end
         end
-        if not MacroSourceCache then EasyModeRunning = false; return end
+        if not MacroSourceCache and next(RegisteredMacros) == nil then EasyModeRunning = false; return end
 
         -- seed the wave tracker BEFORE the first run so a silent restart
         -- mid-macro still reads as wave-regression when the run returns
@@ -876,7 +883,7 @@ StartEasyMode = function()
 
         local lastLive = IsRoundLive()
 
-        while Globals.Easy do
+        while LooperWanted() do
             local live = IsRoundLive()
 
             -- re-resolve if the user points the looper at a new macro
@@ -907,7 +914,7 @@ StartEasyMode = function()
             if RoundSerial > playedSerial and live then
                 playedSerial = RoundSerial
                 task.wait(MACRO_BOOT_GRACE)
-                if not Globals.Easy then break end
+                if not LooperWanted() then break end
                 local ok2, err2 = pcall(RunMacroRound, RoundSerial)
                 if not ok2 then HL_Log("replay crashed: " .. tostring(err2)) end
             end
