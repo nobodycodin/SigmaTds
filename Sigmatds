@@ -812,7 +812,7 @@ end
 
 local Automation = Window:Tab({Title = "Automation", Icon = "bot"})
 Automation:Section({Title = "Match Progression"})
-Automation:Toggle({Title = "Auto Rejoin (Win) / Restart (Loss)", Desc = "Rejoins on win, restarts internally on loss", Value = Globals.AutoRejoin, Callback = function(v) SetSetting("AutoRejoin", v) end})
+Automation:Toggle({Title = "Auto Lobby (Win) / Restart (Loss)", Desc = "Returns to lobby on win, restarts internally on loss", Value = Globals.AutoRejoin, Callback = function(v) SetSetting("AutoRejoin", v) end})
 
 if not IsMobile then
     Automation:Textbox({
@@ -1178,7 +1178,7 @@ Strategies:Toggle({
 local Logger = Window:Tab({Title = "Logger", Icon = "terminal"})
 Logger = Logger:CreateLogger({Title = "STRATEGY LOGGER:", Size = UDim2.new(0, 330, 0, 300)})
 
-local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/SigmaTds/refs/heads/main/Recorder"))()
+local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Sources/Recorder.lua"))()
 RecorderInit({Window = Window, ReplicatedStorage = ReplicatedStorage, LocalPlayer = LocalPlayer, HttpService = HttpService, GameState = GameState, workspace = workspace})
 
 local Settings = Window:Tab({Title = "Settings", Icon = "settings"})
@@ -1294,36 +1294,25 @@ local function GetAllRewards()
     return results
 end
 
-local function RejoinMatch()
-    local remote = game:GetService("ReplicatedStorage"):WaitForChild("RemoteFunction")
-    local success, res = false, nil
-    if Globals.PrivateCode and Globals.PrivateCode ~= "" and not IsMobile then SmartTeleportToLobby(); task.wait(9e9); return end
-    repeat
-        local StateFolder = ReplicatedStorage:FindFirstChild("State")
-        local CurrentMode = StateFolder and StateFolder.Difficulty.Value
-        if CurrentMode then
-            local ok, result = pcall(function()
-                local payload
-                local EventMode = StateFolder:FindFirstChild("Mode") and StateFolder.Mode.Value
-                if CurrentMode == "PizzaParty" then payload = {mode = "halloween", count = 1}
-                elseif CurrentMode == "Hardcore" then payload = {mode = "hardcore", count = 1}
-                elseif CurrentMode == "PollutedWasteland" then payload = {mode = "polluted", count = 1}
-                elseif CurrentMode == "Badlands" then payload = {mode = "badlands", count = 1}
-                elseif EventMode == "DuckEvent" then payload = {difficulty = CurrentMode, mode = "ducky2025", count = 1}
-                elseif CurrentMode == "Trial" then SmartTeleportToLobby(); return true
-                else payload = {difficulty = CurrentMode, mode = "survival", count = 1} end
-                return remote:InvokeServer("Multiplayer", "v2:start", payload)
-            end)
-            if ok and CheckResOk(result) then success = true; res = result else task.wait(0.5) end
-        else task.wait(1) end
-    until success
-    return res
+-- Loss: restart match in place via Voting/Skip (same server, no lobby teleport, no autoexecute)
+local function RestartMatch()
+    Logger:Log("RestartMatch: firing Voting/Skip to restart match in place...")
+    local ok, res = pcall(function()
+        RemoteFunc:InvokeServer("Voting", "Skip")
+    end)
+    if ok then
+        Logger:Log("RestartMatch: Voting/Skip fired successfully.")
+    else
+        Logger:Log("RestartMatch: Voting/Skip failed: " .. tostring(res))
+    end
+    task.wait(2)
+    task.wait(9e9)
 end
 
--- FIXED: RestartMatch now actually triggers a rejoin so autoexecute replays the strategy from the top
-local function RestartMatch()
-    Logger:Log("RestartMatch: reconnecting to lobby to replay strategy...")
-    SmartTeleportToLobby()
+-- Win: send back to lobby via SmartTeleportToLobby
+local function WinBackToLobby()
+    Logger:Log("Win detected. Sending back to lobby...")
+    pcall(function() SmartTeleportToLobby() end)
     task.wait(9e9)
 end
 
@@ -1346,7 +1335,7 @@ local function HandlePostMatch()
     
     if not Globals.SendWebhook then 
         if match.Status == "WIN" then
-            RejoinMatch()
+            WinBackToLobby()
         else
             RestartMatch()
         end
@@ -1372,7 +1361,7 @@ local function HandlePostMatch()
     task.wait(1.5)
     
     if match.Status == "WIN" then
-        RejoinMatch()
+        WinBackToLobby()
     else
         RestartMatch()
     end
@@ -1559,6 +1548,7 @@ local function DoSetOption(TObj, OptName, OptVal, ReqWave)
     end
 end
 
+-- FIXED: Hologram Tower / towerToClone handling (waits for tower indices, retries, logs)
 local function DoActivateAbility(TObj, AbName, AbData, IsLooping)
     if type(AbData) == "boolean" then IsLooping = AbData; AbData = nil end
     AbData = type(AbData) == "table" and AbData or nil
@@ -1566,6 +1556,17 @@ local function DoActivateAbility(TObj, AbName, AbData, IsLooping)
     local CloneIdx, TargetIdx = AbData and AbData.towerToClone, AbData and AbData.towerTarget
     local function attempt()
         while true do
+            if type(CloneIdx) == "number" and not TDS.PlacedTowers[CloneIdx] then
+                Logger:Log("Waiting for towerToClone index " .. CloneIdx .. " to be placed...")
+                task.wait(0.25)
+                continue
+            end
+            if type(TargetIdx) == "number" and not TDS.PlacedTowers[TargetIdx] then
+                Logger:Log("Waiting for towerTarget index " .. TargetIdx .. " to be placed...")
+                task.wait(0.25)
+                continue
+            end
+
             local ok, res = pcall(function()
                 local data
                 if AbData then
@@ -1576,7 +1577,12 @@ local function DoActivateAbility(TObj, AbName, AbData, IsLooping)
                 end
                 return RemoteFunc:InvokeServer("Troops", "Abilities", "Activate", {Troop = TObj, Name = AbName, Data = data})
             end)
-            if ok and CheckResOk(res) then return true end
+
+            if ok and CheckResOk(res) then
+                Logger:Log("Ability '" .. AbName .. "' succeeded.")
+                return true
+            end
+            Logger:Log("Ability '" .. AbName .. "' retrying... (" .. tostring(res) .. ")")
             task.wait(0.25)
         end
     end
@@ -1820,7 +1826,16 @@ function TDS:SellAll(ReqWave)
     end)
 end
 
-function TDS:Ability(idx, name, data, loop) local t = self.PlacedTowers[idx]; if not t then return false end; Logger:Log("Activating ability '" .. name .. "' for tower index: " .. idx); return DoActivateAbility(t, name, data, loop) end
+-- FIXED: waits for tower index before attempting ability
+function TDS:Ability(idx, name, data, loop)
+    while not self.PlacedTowers[idx] do
+        Logger:Log("TDS:Ability waiting for tower index " .. tostring(idx) .. " to be placed...")
+        task.wait(0.25)
+    end
+    local t = self.PlacedTowers[idx]
+    Logger:Log("Activating ability '" .. name .. "' for tower index: " .. idx)
+    return DoActivateAbility(t, name, data, loop)
+end
 
 function TDS:AutoChain(...)
     local TowerIndices = {...}; if #TowerIndices == 0 then return end; local running = true
@@ -1932,7 +1947,7 @@ local function StartAutoPickups()
     end)
 end
 
--- FIXED: Auto Skip is now 0.5 seconds instead of 1 second
+-- Auto Skip is 0.5s
 local function StartAutoSkip()
     if AutoSkipRunning or not Globals.AutoSkip then return end
     AutoSkipRunning = true
@@ -1940,7 +1955,7 @@ local function StartAutoSkip()
         while Globals.AutoSkip do
             local SkipVisible = PlayerGui:FindFirstChild("ReactOverridesVote") and PlayerGui.ReactOverridesVote:FindFirstChild("Frame") and PlayerGui.ReactOverridesVote.Frame:FindFirstChild("votes") and PlayerGui.ReactOverridesVote.Frame.votes:FindFirstChild("vote")
             if SkipVisible and SkipVisible.Position == UDim2.new(0.5, 0, 0.5, 0) then RunVoteSkip() end
-            task.wait(0.5) -- FIXED: 0.5s poll
+            task.wait(0.5)
         end
         AutoSkipRunning = false
     end)
