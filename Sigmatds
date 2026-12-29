@@ -690,21 +690,156 @@ local function StartAutoReady()
     end)
 end
 
-local function StartEasyMode()
+-- ============================================================
+-- MACRO RELAUNCH CORE (RESTART-AWARE)
+-- why the old looper died on restarts:
+--   1) exit check read GameState (frozen once at script load) and
+--      game:IsLoaded() (never flips back) -> EasyModeRunning welded
+--      itself true forever, master loop never relaunched the macro
+--   2) Window:Notify here sat OUTSIDE Window's lexical scope ->
+--      thread crashed the moment the first run returned
+--   3) TDS.PlacedTowers carried dead tower refs across rounds
+-- this core probes the GUI live, tracks a round serial, and replays
+-- the macro once per detected round (rewards-screen edge + wave
+-- regression, so silent v2:restarts get caught too)
+-- ============================================================
+
+local MACRO_SOURCE = "https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Strategies/Easy.lua"
+local MACRO_BOOT_GRACE = 4
+
+local StartEasyMode -- forward declaration; assigned below, toggle + master loop call it
+
+local RoundSerial = 0
+local MacroSourceCache = nil
+local RegisteredMacros = {}
+
+local function HL_Notify(cfg) if _G.HL_Notify then pcall(_G.HL_Notify, cfg) end end
+local function HL_Log(msg) print("[Heavens Leak/Macro] " .. tostring(msg)) end
+
+local function IsRoundOver()
+    local rewards = PlayerGui:FindFirstChild("ReactGameNewRewards")
+    if not rewards then return false end
+    local frame = rewards:FindFirstChild("Frame")
+    local gameOver = frame and frame:FindFirstChild("gameOver")
+    local screen = gameOver and gameOver:FindFirstChild("RewardsScreen")
+    return screen ~= nil and screen:FindFirstChild("RewardsSection") ~= nil
+end
+
+local function IsRoundLive()
+    if PlayerGui:FindFirstChild("ReactLobbyHud") then return false end
+    if not PlayerGui:FindFirstChild("ReactUniversalHotbar") then return false end
+    if not workspace:FindFirstChild("Map") then return false end
+    return not IsRoundOver()
+end
+
+local function ReadWave()
+    local st = workspace:FindFirstChild("State")
+    local wave = st and st:FindFirstChild("Wave")
+    if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
+    local rs = ReplicatedStorage:FindFirstChild("State")
+    wave = rs and rs:FindFirstChild("Wave")
+    if wave and wave:IsA("ValueBase") then local n = tonumber(wave.Value); if n then return n end end
+    local hud = PlayerGui:FindFirstChild("ReactGameTopGameDisplay")
+    local frame = hud and hud:FindFirstChild("Frame")
+    local waveF = frame and frame:FindFirstChild("wave")
+    local cont = waveF and waveF:FindFirstChild("container")
+    local val = cont and cont:FindFirstChild("value")
+    if val then return tonumber(val.Text:match("(%d+)")) end
+    return nil
+end
+
+local function ResetRoundState()
+    -- wipe in place so TDS["placed_towers"] / shared.TDSTable stay in sync
+    for i = #TDS.PlacedTowers, 1, -1 do TDS.PlacedTowers[i] = nil end
+    TDS.LastVoteSkipTarget = 0
+    for model in pairs(TowerFailCount) do TowerFailCount[model] = nil end
+    for model in pairs(TowerSkipUntil) do TowerSkipUntil[model] = nil end
+end
+
+-- external macros / recorded strat players can hook in:
+-- TDS:RegisterRoundMacro("name", function(serial) ... end)
+function TDS:RegisterRoundMacro(name, fn)
+    if type(fn) ~= "function" then return false end
+    RegisteredMacros[tostring(name)] = fn
+    return true
+end
+_G.HL_RegisterRoundMacro = function(name, fn) return TDS:RegisterRoundMacro(name, fn) end
+
+local function RunMacroRound(serial)
+    ResetRoundState()
+    HL_Log("replaying macros for round #" .. serial)
+    HL_Notify({Title = "Heavens Leak", Desc = "Macro loop — round #" .. serial, Time = 3})
+
+    local ok, err = pcall(function()
+        local fn = loadstring(MacroSourceCache)
+        if fn then fn() end
+    end)
+    if not ok then HL_Log("strategy crashed: " .. tostring(err)) end
+
+    for name, fn in pairs(RegisteredMacros) do
+        local ok2, err2 = pcall(fn, serial)
+        if not ok2 then HL_Log("macro '" .. name .. "' crashed: " .. tostring(err2)) end
+    end
+end
+
+StartEasyMode = function()
     if EasyModeRunning or not Globals.Easy then return end
     EasyModeRunning = true
     task.spawn(function()
-        local content = nil
-        while Globals.Easy and content == nil do
-            local success, res = pcall(function() return game:HttpGet("https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Strategies/Easy.lua") end)
-            if success and type(res) == "string" then content = res else task.wait(1) end
+        while not (TDS and TDS.Loadout) do task.wait(0.25) end
+
+        -- fetch once, cache forever (old version re-fetched every relaunch
+        -- and died in silence whenever github hiccuped)
+        while Globals.Easy and not MacroSourceCache do
+            local ok, res = pcall(function() return game:HttpGet(MACRO_SOURCE) end)
+            if ok and type(res) == "string" and #res > 64 then MacroSourceCache = res else task.wait(2) end
         end
-        if content then
-            while not (TDS and TDS.Loadout) do task.wait(0.5) end
-            local func = loadstring(content)
-            if func then pcall(func); Window:Notify({Title = "Heavens Leak", Desc = "Running...", Time = 3}) end
+        if not MacroSourceCache then EasyModeRunning = false; return end
+
+        -- seed the wave tracker BEFORE the first run so a silent restart
+        -- mid-macro still reads as wave-regression when the run returns
+        local lastWave = ReadWave() or -1
+
+        -- first run mirrors the old looper: fire immediately — the macro
+        -- itself queues the match if we're sat in the lobby
+        RoundSerial += 1
+        local playedSerial = RoundSerial
+        local ok, err = pcall(RunMacroRound, RoundSerial)
+        if not ok then HL_Log("first run crashed: " .. tostring(err)) end
+
+        local lastLive = IsRoundLive()
+
+        while Globals.Easy do
+            local live = IsRoundLive()
+
+            -- trigger 1: rewards screen closed / hotbar back = fresh round
+            if live and not lastLive then
+                RoundSerial += 1
+                lastWave = -1
+            end
+
+            -- trigger 2: silent v2:restart can skip the rewards screen —
+            -- the wave counter dropping backwards is the only tell
+            if live then
+                local wave = ReadWave()
+                if wave then
+                    if lastWave >= 0 and wave < lastWave then RoundSerial += 1 end
+                    lastWave = wave
+                end
+            end
+
+            -- one replay per detected round, after the map settles
+            if RoundSerial > playedSerial and live then
+                playedSerial = RoundSerial
+                task.wait(MACRO_BOOT_GRACE)
+                if not Globals.Easy then break end
+                local ok2, err2 = pcall(RunMacroRound, RoundSerial)
+                if not ok2 then HL_Log("replay crashed: " .. tostring(err2)) end
+            end
+
+            lastLive = live
+            task.wait(0.5)
         end
-        repeat task.wait(2) until not Globals.Easy or (GameState == "GAME" and not game:IsLoaded())
         EasyModeRunning = false
     end)
 end
@@ -713,6 +848,8 @@ local Window = Library:Window({
     Title = "Heavens Leak", Desc = "your #1 hub", Theme = "Default", Icon = 99432006374500,
     Config = {Keybind = Enum.KeyCode.LeftControl, Size = UDim2.new(0, 500, 0, 400)}
 })
+-- notify hook for the macro relaunch core (it sits above Window's scope)
+_G.HL_Notify = function(cfg) pcall(function() Window:Notify(cfg) end) end
 
 local function GetUpgradeCost(towerModel)
     local rep = towerModel:FindFirstChild("TowerReplicator")
