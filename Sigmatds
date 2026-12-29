@@ -3,7 +3,18 @@
 -- ============================================================
 local LoaderMode = false
 
-local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/library-heaven/refs/heads/main/library.lua"))()
+-- UI library (armored — a dead fetch here used to kill the whole chunk
+-- with a cryptic nil-call instead of telling you why)
+local Library do
+    local okLib, result = pcall(function()
+        return loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/library-heaven/refs/heads/main/library.lua"))()
+    end)
+    if not okLib or type(result) ~= "table" then
+        warn("[Heavens Leak] UI library failed to load — HttpGet is dead or the repo moved")
+        return
+    end
+    Library = result
+end
 
 local Globals = getgenv()
 local Players = game:GetService("Players")
@@ -137,7 +148,7 @@ local DefaultSettings = {
     AutoPickups = false, ClaimRewards = false, SendWebhook = false, NoRecoil = false,
     SellFarmsWave = 1, WebhookURL = "", PickupMethod = "Pathfinding", StreamerMode = false,
     HideUsername = true, StreamerName = "", tagName = "None", Modifiers = {},
-    AutoUpgradeEnabled = false, AutoUpgradeTower = "None", AutoUpgradeStrategy = "None",
+    AutoUpgradeEnabled = false, AutoUpgradeTower = "None", AutoUpgradeStrategy = "None", MacroURL = "",
 }
 
 local TimeScaleValues = {0.5, 1, 1.5, 2}
@@ -263,6 +274,33 @@ TDS["matchmaking_map"] = TDS.MatchmakingMap
 local UpgradeHistory = {}
 shared.TDSTable = TDS
 shared["TDS_Table"] = TDS
+
+-- ==================================================================
+-- DEAD-CHAIN BYPASS
+-- the Recorder (fetched near the bottom of this file) internally
+-- loadstrings DuxiiT's Library.lua — a 3-line stub that redirects to
+-- jnkie.com/loaders/getaether. that endpoint now serves a redirect
+-- page / cloudflare HTML instead of Lua, loadstring returns nil, and
+-- the nil() call crashed the ENTIRE hub chunk at Recorder init (the
+-- "attempt to call a nil value / Line 8" spam in the console). we
+-- patch the Recorder's source before loadstring so it uses THIS
+-- hub's live TDS table — which is exactly what that Library.lua
+-- returned anyway (repeat task.wait until shared.TDSTable).
+-- ==================================================================
+local RECORDER_URL = "https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Sources/Recorder.lua"
+local DEAD_LIB_PATTERN = 'loadstring%(game:HttpGet%("https://raw%.githubusercontent%.com/DuxiiT/auto%-strat/refs/heads/main/Library%.lua"%)%)%(%)'
+
+local function LoadRecorderPatched()
+    local ok, src = pcall(function() return game:HttpGet(RECORDER_URL) end)
+    if not ok or type(src) ~= "string" or #src < 100 then return nil, "recorder fetch failed" end
+    local patched, count = src:gsub(DEAD_LIB_PATTERN, 'loadstring("return shared.TDSTable")()')
+    if count == 0 then
+        warn("[Heavens Leak] Recorder source changed — dead-chain bypass didn't match, pcall armor will hold")
+    end
+    local okLoad, chunk = pcall(loadstring, patched)
+    if not okLoad or type(chunk) ~= "function" then return nil, "recorder loadstring failed" end
+    return chunk
+end
 
 local function SaveSettings()
     local DataToSave = {}
@@ -793,11 +831,35 @@ StartEasyMode = function()
     task.spawn(function()
         while not (TDS and TDS.Loadout) do task.wait(0.25) end
 
-        -- fetch once, cache forever (old version re-fetched every relaunch
-        -- and died in silence whenever github hiccuped)
-        while Globals.Easy and not MacroSourceCache do
+        -- source resolver: custom URL/file first, built-in Easy.lua second
+        -- (Easy.lua is DEAD — the DuxiiT repo wiped it, 404 — so the
+        -- recorder's Strat.txt output or any hosted macro goes first)
+        local function ResolveMacroSource()
+            local custom = type(Globals.MacroURL) == "string" and Globals.MacroURL or ""
+            if custom ~= "" then
+                if isfile and readfile and isfile(custom) then
+                    local okF, data = pcall(readfile, custom)
+                    if okF and type(data) == "string" and #data > 64 then return data, "file:" .. custom end
+                end
+                local ok, res = pcall(function() return game:HttpGet(custom) end)
+                if ok and type(res) == "string" and #res > 64 and not res:match("^%s*404") then return res, custom end
+            end
             local ok, res = pcall(function() return game:HttpGet(MACRO_SOURCE) end)
-            if ok and type(res) == "string" and #res > 64 then MacroSourceCache = res else task.wait(2) end
+            if ok and type(res) == "string" and #res > 64 and not res:match("^%s*404") then return res, MACRO_SOURCE end
+            return nil
+        end
+
+        local MacroCacheURL, lastCustomTried, deadNotified = nil, nil, false
+        while Globals.Easy and not MacroSourceCache do
+            MacroSourceCache, MacroCacheURL = ResolveMacroSource()
+            if not MacroSourceCache then
+                if not deadNotified then
+                    deadNotified = true
+                    HL_Log("macro source DEAD — old Easy.lua is 404. Set a Custom Macro URL or 'Strat.txt' in the Strategies tab")
+                    HL_Notify({Title = "Heavens Leak", Desc = "Old Easy.lua source is dead (404) - set Custom Macro URL (try Strat.txt) in Strategies tab", Time = 10, Type = "warning"})
+                end
+                task.wait(5)
+            end
         end
         if not MacroSourceCache then EasyModeRunning = false; return end
 
@@ -816,6 +878,14 @@ StartEasyMode = function()
 
         while Globals.Easy do
             local live = IsRoundLive()
+
+            -- re-resolve if the user points the looper at a new macro
+            -- mid-session (Strategies tab -> Custom Macro URL / File)
+            if type(Globals.MacroURL) == "string" and Globals.MacroURL ~= "" and Globals.MacroURL ~= lastCustomTried then
+                lastCustomTried = Globals.MacroURL
+                local src, url = ResolveMacroSource()
+                if src then MacroSourceCache, MacroCacheURL, deadNotified = src, url, false end
+            end
 
             -- trigger 1: rewards screen closed / hotbar back = fresh round
             if live and not lastLive then
@@ -1313,15 +1383,37 @@ Configuration:Button({
 local Strategies = Window:Tab({Title = "Strategies", Icon = "clipboard-list"})
 Strategies:Section({Title = "Survival Strategies"})
 Strategies:Toggle({
-    Title = "Easy Mode (Summer Castle)", Desc = "Requires: Normal Scout\nMap: Summer Castle", Value = Globals.Easy,
+    Title = "Easy Mode (Summer Castle)", Desc = "Old source is dead (404) - set a Custom Macro below", Value = Globals.Easy,
     Callback = function(v) Globals.Easy = v; SetSetting("Easy", v); if v then StartEasyMode() end end
+})
+Strategies:Textbox({
+    Title = "Custom Macro URL / File", Desc = "Tried first - the old Easy.lua source is dead (404)",
+    Placeholder = "https://.../your-strat.lua or Strat.txt", Value = Globals.MacroURL or "", ClearTextOnFocus = false,
+    Callback = function(text) SetSetting("MacroURL", text or "") end
+})
+Strategies:Button({
+    Title = "Use Recorded Macro (Strat.txt)", Desc = "Points the looper at the Recorder's Strat.txt output",
+    Callback = function()
+        SetSetting("MacroURL", "Strat.txt")
+        if Globals.Easy and not EasyModeRunning then StartEasyMode() end
+        Window:Notify({Title = "Heavens Leak", Desc = "Macro source set to Strat.txt", Time = 3})
+    end
 })
 
 local Logger = Window:Tab({Title = "Logger", Icon = "terminal"})
 Logger = Logger:CreateLogger({Title = "STRATEGY LOGGER:", Size = UDim2.new(0, 330, 0, 300)})
 
-local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Sources/Recorder.lua"))()
-RecorderInit({Window = Window, ReplicatedStorage = ReplicatedStorage, LocalPlayer = LocalPlayer, HttpService = HttpService, GameState = GameState, workspace = workspace})
+-- RECORDER INIT (armored + dead-chain bypassed — this used to be the
+-- line that took the whole hub down with it)
+do
+    local chunk, err = LoadRecorderPatched()
+    if type(chunk) == "function" then
+        local okInit, errInit = pcall(chunk, {Window = Window, ReplicatedStorage = ReplicatedStorage, LocalPlayer = LocalPlayer, HttpService = HttpService, GameState = GameState, workspace = workspace})
+        if not okInit then warn("[Heavens Leak] Recorder init failed: " .. tostring(errInit)) end
+    else
+        warn("[Heavens Leak] Recorder unavailable (" .. tostring(err) .. ") — hub continues without it")
+    end
+end
 
 local Settings = Window:Tab({Title = "Settings", Icon = "settings"})
 Settings:Section({Title = "Settings"})
