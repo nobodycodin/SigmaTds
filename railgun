@@ -1,0 +1,1388 @@
+
+
+-- ============================================================
+-- SERVICES
+-- ============================================================
+local LocalPlayer    = game:GetService("Players").LocalPlayer
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace      = game:GetService("Workspace")
+local CoreGui        = game:GetService("CoreGui")
+local Players        = game:GetService("Players")
+local Debris         = game:GetService("Debris")
+
+-- Wait for the hotbar (keeps the original wait order)
+LocalPlayer:WaitForChild("PlayerGui")
+    :WaitForChild("ReactUniversalHotbar")
+    :WaitForChild("Frame")
+    :WaitForChild("troops")
+
+-- ============================================================
+-- CONFIG
+-- ============================================================
+getgenv().config = {
+    autofire               = true,
+    autoCaliber            = true,
+    mode                   = "First",
+    baseFireRate           = 26,
+    maxMultiTargets        = 15,
+    unlimitedRange         = true,
+    chams                  = true,
+    showBulletLines        = true,
+    specialTargetPriority  = true,
+    rangePadding           = 3,
+    nearEndPriority        = true,
+    nearEndProgressThreshold = 0.8,
+    nearEndForceBonus      = 2.5,
+    strongModePathWeight   = 1.6,
+    strongModeHpWeight     = 0.65,
+    hitSoundsVolume        = 0,
+    customHitSoundId       = "",
+    rainbowTracers         = false,
+    rainbowESP             = false,
+    aimHeightOffset        = -0.5,
+}
+
+-- ============================================================
+-- NPC REPLICATOR REQUIRE (skip on solara/xeno)
+-- ============================================================
+local function getNPCReplicator()
+    local executorName = ""
+    if type(identifyexecutor) == "function" then
+        pcall(function() executorName = string.lower(identifyexecutor() or "") end)
+    end
+    for _, blocked in ipairs({"solara", "xeno"}) do
+        if string.find(executorName, blocked) then return nil end
+    end
+    local ok, result = pcall(function()
+        return require(ReplicatedStorage.Client.Modules.Replicators.NPCReplicator)
+    end)
+    if ok and result then return result end
+    return nil
+end
+
+local NPCReplicator = getNPCReplicator()
+
+-- ============================================================
+-- DEBUG LOGGER (limits to 100 lines)
+-- ============================================================
+local debugCount = 0
+local function debugLog(msg)
+    print(msg)
+    if debugCount >= 100 then return end
+    debugCount += 1
+    pcall(function()
+        if not writefile then return end
+        if debugCount == 1 then
+            writefile("gatling_debug.txt", msg .. "\n")
+        elseif not appendfile then
+            writefile("gatling_debug.txt", (readfile("gatling_debug.txt") or "") .. msg .. "\n")
+        else
+            appendfile("gatling_debug.txt", msg .. "\n")
+        end
+        if debugCount == 100 then
+            print("[DEBUG] Reached 100 logs. Logging stopped.")
+            if appendfile then
+                appendfile("gatling_debug.txt", "[DEBUG] Reached 100 logs.\n")
+            end
+        end
+    end)
+end
+
+-- ============================================================
+-- THEME
+-- ============================================================
+local theme = {
+    Bg     = Color3.fromRGB(12, 12, 18),
+    Header = Color3.fromRGB(18, 18, 25),
+    Accent = Color3.fromRGB(90, 140, 255),
+    Text   = Color3.fromRGB(245, 245, 255),
+    TextDim = Color3.fromRGB(140, 140, 160),
+    Stroke = Color3.fromRGB(45, 45, 65),
+}
+
+-- ============================================================
+-- WEAK TABLES (state)
+-- ============================================================
+local damageHistory    = setmetatable({}, { __mode = "k" })
+local modelCache       = setmetatable({}, { __mode = "k" })
+
+-- ============================================================
+-- CLEANUP PREVIOUS INSTANCES
+-- ============================================================
+if getgenv().RunningTowers then
+    for _, runningTower in pairs(getgenv().RunningTowers) do
+        if typeof(runningTower) == "thread" then task.cancel(runningTower) end
+    end
+end
+getgenv().RunningTowers = {}
+
+for _, guiName in ipairs({
+    {"TheRailgun_UI", CoreGui},
+    {"TheRailgun_UI", Players.LocalPlayer.PlayerGui},
+    {"TheRailgun_TargetESP", CoreGui},
+    {"KOPI_GATLING_UI", CoreGui},
+    {"KOPI_GATLING_UI", Players.LocalPlayer.PlayerGui},
+    {"KopiTargetESP", CoreGui},
+    {"KopiChams", CoreGui},
+    {"TheRailgun_BulletLines", Workspace},
+}) do
+    local obj = guiName[2] and guiName[2]:FindFirstChild(guiName[1])
+    if obj then obj:Destroy() end
+end
+
+if getgenv().BulletHitCleaner then
+    getgenv().BulletHitCleaner:Disconnect()
+    getgenv().BulletHitCleaner = nil
+end
+if getgenv().HitmarkerListener then
+    getgenv().HitmarkerListener:Disconnect()
+end
+
+-- ============================================================
+-- REMOVE HITMARKERS / DAMAGE DISPLAY
+-- ============================================================
+local function removeHitmarkerView()
+    local pg = Players.LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        local h = pg:FindFirstChild("ReactGameHitmarkerView")
+        if h then h:Destroy() end
+    end
+end
+removeHitmarkerView()
+
+getgenv().HitmarkerListener = Players.LocalPlayer:WaitForChild("PlayerGui")
+    .ChildAdded:Connect(function(child)
+        if child.Name == "ReactGameHitmarkerView" then
+            task.wait()
+            child:Destroy()
+        end
+    end)
+
+pcall(function()
+    local network = ReplicatedStorage:WaitForChild("Network", 5)
+    local damage  = network and network:WaitForChild("Damage", 5)
+    local ured    = damage and damage:FindFirstChild("URE:DisplayDamage")
+    if ured then ured:Destroy() end
+end)
+
+-- ============================================================
+-- BULLET LINE FOLDER
+-- ============================================================
+local bulletFolder = Instance.new("Folder")
+bulletFolder.Name = "TheRailgun_BulletLines"
+bulletFolder.Parent = Workspace
+
+local function clearBulletLines()
+    if bulletFolder.Parent then bulletFolder:ClearAllChildren() end
+end
+
+-- ============================================================
+-- BULLET LINE RENDERER
+-- ============================================================
+local function spawnBulletLine(originModel, _instance, targetPos)
+    if getgenv().config.showBulletLines ~= true then return end
+    if typeof(targetPos) ~= "Vector3" then return end
+
+    local startPos = originModel:GetPivot().Position + Vector3.new(0, 3, 0)
+    local magnitude = (targetPos - startPos).Magnitude
+    if magnitude <= 0.05 then return end
+
+    local startPart = Instance.new("Part")
+    startPart.Name = "BulletLineStart"
+    startPart.Size = Vector3.new(0.05, 0.05, 0.05)
+    startPart.Anchored = true
+    startPart.CanCollide = false
+    startPart.CanQuery = false
+    startPart.CanTouch = false
+    startPart.Transparency = 1
+    startPart.CFrame = CFrame.new(startPos)
+    startPart.Parent = bulletFolder
+
+    local endPart = Instance.new("Part")
+    endPart.Name = "BulletLineEnd"
+    endPart.Size = Vector3.new(0.05, 0.05, 0.05)
+    endPart.Anchored = true
+    endPart.CanCollide = false
+    endPart.CanQuery = false
+    endPart.CanTouch = false
+    endPart.Transparency = 1
+    endPart.CFrame = CFrame.new(targetPos)
+    endPart.Parent = bulletFolder
+
+    local att0 = Instance.new("Attachment", startPart)
+    local att1 = Instance.new("Attachment", endPart)
+
+    local primaryColor = getgenv().config.rainbowTracers
+        and Color3.fromHSV(tick() * 0.25 % 1, 1, 1)
+        or (startPart:GetAttribute("BulletColor") or Color3.fromRGB(255, 220, 130))
+    local secondaryColor = getgenv().config.rainbowTracers
+        and Color3.fromHSV(tick() * 0.25 % 1, 1, 1)
+        or Color3.fromRGB(255, 255, 255)
+
+    local function makeBeam(color, brightness, zOffset, width0, width1, texLen, texSpeed, transparency)
+        local beam = Instance.new("Beam")
+        beam.Attachment0 = att0
+        beam.Attachment1 = att1
+        beam.FaceCamera = true
+        beam.LightEmission = 1
+        pcall(function()
+            beam.LightInfluence = 0
+            beam.Brightness = brightness
+            beam.ZOffset = zOffset
+        end)
+        beam.Texture = ""
+        beam.TextureMode = Enum.TextureMode.Wrap
+        beam.TextureLength = texLen
+        beam.TextureSpeed = texSpeed
+        beam.Width0 = width0
+        beam.Width1 = width1
+        beam.Color = ColorSequence.new(color)
+        beam.Transparency = transparency
+        beam.Parent = startPart
+        return beam
+    end
+
+    makeBeam(primaryColor, 2, 0.2, 0.15, 0.1, 2, 12,
+        NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.03),
+            NumberSequenceKeypoint.new(0.75, 0.18),
+            NumberSequenceKeypoint.new(1, 0.35),
+        }))
+
+    makeBeam(secondaryColor, 3, 0.25, 0.06, 0.04, 1.5, 18,
+        NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.02),
+            NumberSequenceKeypoint.new(1, 0.15),
+        }))
+
+    local life = math.clamp(magnitude / 120, 0.09, 0.35)
+    task.delay(life * 0.72, function()
+        if startPart.Parent then
+            for _, b in ipairs(startPart:GetChildren()) do
+                if b:IsA("Beam") then b.Enabled = false end
+            end
+        end
+    end)
+    Debris:AddItem(startPart, life + 0.03)
+    Debris:AddItem(endPart, life + 0.03)
+end
+
+-- ============================================================
+-- DAMAGE HISTORY (per-model "recent damage" tracker)
+-- ============================================================
+local function pruneDamage(model, now, window)
+    if not model then return 0 end
+    local hist = damageHistory[model]
+    if not hist or not hist.entries then return 0 end
+    local entries = hist.entries
+    local writeIdx, total = 1, 0
+    for i = 1, #entries do
+        local e = entries[i]
+        if e and now - (e.t or now) <= window then
+            entries[writeIdx] = e
+            writeIdx += 1
+            total += tonumber(e.d) or 0
+        end
+    end
+    for i = writeIdx, #entries do entries[i] = nil end
+    if writeIdx == 1 then damageHistory[model] = nil end
+    return total
+end
+
+local function getRecentDamage(model)
+    return pruneDamage(model, os.clock(), 0.2)
+end
+
+local function addDamage(model, amount)
+    if not model or amount <= 0 then return end
+    local now = os.clock()
+    local hist = damageHistory[model]
+    if not hist then
+        hist = { entries = {} }
+        damageHistory[model] = hist
+    end
+    table.insert(hist.entries, { t = now, d = amount })
+end
+
+-- ============================================================
+-- LUNA UI (optional)
+-- ============================================================
+local function loadUI()
+    local ok, result = pcall(function()
+        return loadstring(game:HttpGet("https://raw.nebulasoftworks.xyz/luna", true))()
+    end)
+    if not ok or not result then
+        warn("Luna UI failed to load: " .. tostring(result))
+        return
+    end
+
+    local window = result:CreateWindow({
+        Name = "The Railgun",
+        Subtitle = "Improved by N",
+        LogoID = "82764282088796",
+        LoadingEnabled = true,
+        LoadingTitle = "The Railgun",
+        LoadingSubtitle = "Booting Luna UI",
+        ConfigSettings = { RootFolder = "TheRailgun", ConfigFolder = "Configs" },
+        KeySystem = false,
+    })
+
+    local function firstOpt(tbl)
+        if typeof(tbl) == "table" then return tbl[1] end
+        return tbl
+    end
+
+    local tab = window:CreateTab({ Name = "Main", Icon = "view_in_ar", ImageSource = "Material", ShowTitle = true })
+    tab:CreateSection("Combat")
+
+    tab:CreateToggle({
+        Name = "Auto Fire",
+        CurrentValue = getgenv().config.autofire,
+        Callback = function(v) getgenv().config.autofire = v end,
+    }, "autofire")
+
+    tab:CreateToggle({
+        Name = "Show Bullet lines",
+        CurrentValue = getgenv().config.showBulletLines == true,
+        Callback = function(v)
+            getgenv().config.showBulletLines = v
+            if not v then clearBulletLines() end
+        end,
+    }, "show_bullet_lines")
+
+    tab:CreateToggle({
+        Name = "Rainbow Bullet lines",
+        CurrentValue = getgenv().config.rainbowTracers == true,
+        Callback = function(v) getgenv().config.rainbowTracers = v end,
+    }, "rainbow_tracers")
+
+    tab:CreateSlider({
+        Name = "Hitsounds Volume",
+        Range = { 0, 100 },
+        Increment = 5,
+        CurrentValue = getgenv().config.hitSoundsVolume or 0,
+        Callback = function(v) getgenv().config.hitSoundsVolume = v end,
+    }, "hits_volume")
+
+    tab:CreateInput({
+        Name = "Custom Hitsound ID",
+        PlaceholderText = "",
+        CurrentValue = getgenv().config.customHitSoundId or "",
+        Numeric = true,
+        Enter = false,
+        Callback = function(v) getgenv().config.customHitSoundId = v end,
+    }, "custom_hit_id")
+
+    tab:CreateDropdown({
+        Name = "Target Mode",
+        Options = { "First", "Strongest", "Close" },
+        CurrentOption = { getgenv().config.mode },
+        MultipleOptions = false,
+        Callback = function(v) getgenv().config.mode = firstOpt(v) end,
+    }, "target_mode")
+
+    tab:CreateToggle({
+        Name = "Target ESP",
+        CurrentValue = getgenv().config.chams == true,
+        Callback = function(v) getgenv().config.chams = v end,
+    }, "target_esp")
+
+    tab:CreateToggle({
+        Name = "Rainbow ESP",
+        CurrentValue = getgenv().config.rainbowESP == true,
+        Callback = function(v) getgenv().config.rainbowESP = v end,
+    }, "rainbow_esp")
+
+    tab:CreateSection("Gun Settings")
+
+    tab:CreateSlider({
+        Name = "Fire Rate (Ticks/sec)",
+        Range = { 1, 100 },
+        Increment = 1,
+        CurrentValue = getgenv().config.baseFireRate,
+        Callback = function(v) getgenv().config.baseFireRate = tonumber(v) or 100 end,
+    }, "base_fire_rate")
+
+    tab:CreateSlider({
+        Name = "Max Multi-Targets",
+        Range = { 1, 15 },
+        Increment = 1,
+        CurrentValue = getgenv().config.maxMultiTargets,
+        Callback = function(v) getgenv().config.maxMultiTargets = tonumber(v) or 2 end,
+    }, "max_multi_targets")
+
+    window:CreateTab({ Name = "Config Tab", Icon = "settings", ImageSource = "Material", ShowTitle = true })
+        :BuildConfigSection()
+
+    pcall(function() result:LoadAutoloadConfig() end)
+end
+
+loadUI()
+
+-- ============================================================
+-- TARGET HIGHLIGHTS (chams)
+-- ============================================================
+local function drawHighlights(targetList)
+    local folder = Workspace.CurrentCamera:FindFirstChild("Railgun_Highlights")
+    if not folder then
+        folder = Instance.new("Folder")
+        folder.Name = "Railgun_Highlights"
+        folder.Parent = Workspace.CurrentCamera
+    else
+        folder:ClearAllChildren()
+    end
+
+    local config = getgenv().config
+    if not config.chams then return end
+
+    local limit = tonumber(config.maxMultiTargets) or 6
+    local drawn = 0
+    for _, target in ipairs(targetList) do
+        if drawn >= limit then break end
+        drawn += 1
+        local color = getgenv().config.rainbowESP
+            and Color3.fromHSV(tick() * 0.25 % 1, 1, 1)
+            or theme.Accent
+        local hl = Instance.new("Highlight", folder)
+        hl.Adornee = target.Model
+        hl.FillColor = color
+        hl.OutlineColor = color
+        hl.FillTransparency = 0.75
+        hl.OutlineTransparency = 0
+    end
+end
+
+-- ============================================================
+-- PATH END / BASE POSITION
+-- ============================================================
+local function getPathEndPosition()
+    for _, name in ipairs({ "Exit", "End", "EndPoint", "Lives" }) do
+        local inst = Workspace:FindFirstChild(name, true)
+        if inst and inst:IsA("BasePart") then return inst.Position end
+    end
+    return Vector3.new(0, 10, 0)
+end
+
+-- ============================================================
+-- UTIL: name normalization
+-- ============================================================
+local function normalizeName(s)
+    if type(s) ~= "string" then return "" end
+    return string.lower(s):gsub("[^%w]", "")
+end
+
+-- ============================================================
+-- UTIL: read a numeric field from an instance
+-- ============================================================
+local function readNumeric(instance, names, recursive)
+    if not instance then return nil end
+    for _, name in ipairs(names) do
+        local attr = instance:GetAttribute(name)
+        if type(attr) == "number" then return attr end
+        if type(attr) == "string" then
+            local n = tonumber(attr)
+            if n then return n end
+        end
+        local child = instance:FindFirstChild(name, recursive == true)
+        if child then
+            if child:IsA("NumberValue") or child:IsA("IntValue") then
+                return child.Value
+            elseif child:IsA("StringValue") then
+                local n = tonumber(child.Value)
+                if n then return n end
+            end
+        end
+    end
+    return nil
+end
+
+local HEALTH_NAMES     = { "Health", "HP", "HitPoints", "Hitpoints", "CurrentHealth", "CurrentHP", "Hp" }
+local MAX_HEALTH_NAMES = { "MaxHealth", "MaxHP", "HealthMax", "HitPointMax", "MaximumHealth" }
+
+local function isHitboxPart(part)
+    if part and part:IsA("BasePart") then
+        local n = string.lower(part.Name or "")
+        return string.find(n, "hitbox", 1, true) ~= nil
+            or string.find(n, "hurtbox", 1, true) ~= nil
+    end
+    return false
+end
+
+local function findPrimaryPart(model)
+    if not model then return nil end
+    local fallback
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then
+            fallback = fallback or d
+            if not isHitboxPart(d) then return d end
+        end
+    end
+    return fallback
+end
+
+local function findModelRootPart(model)
+    if not model then return nil end
+    local hb = model:FindFirstChild("Hitbox")
+    if hb and hb:IsA("BasePart") then return hb end
+    local rp = model:FindFirstChild("RootPart")
+    if rp and rp:IsA("BasePart") then return rp end
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if hrp and hrp:IsA("BasePart") then return hrp end
+    if model.PrimaryPart and model.PrimaryPart:IsA("BasePart") then return model.PrimaryPart end
+    return findPrimaryPart(model)
+end
+
+-- ============================================================
+-- SPECIAL TARGET DETECTION
+-- ============================================================
+local SPECIAL_KEYWORDS = { "summon" }
+
+local function hasKeyword(text, list)
+    if type(text) ~= "string" then return false end
+    local lower = string.lower(text)
+    for _, kw in ipairs(list) do
+        if string.find(lower, kw, 1, true) then return true end
+    end
+    return false
+end
+
+local function isIceBeacon(instance, replicator)
+    return (replicator and replicator:GetAttribute("Name") == "Ice Beacon")
+        or (instance and instance.Name == "Ice Beacon")
+        or false
+end
+
+local function isSpecialUnit(model, replicator)
+    if model then
+        if hasKeyword(model.Name, SPECIAL_KEYWORDS) then return true end
+        for _, a in ipairs({ "DisplayName", "Name", "Type", "Class" }) do
+            if hasKeyword(model:GetAttribute(a), SPECIAL_KEYWORDS) then return true end
+        end
+    end
+    if replicator then
+        if hasKeyword(replicator.Name, SPECIAL_KEYWORDS) then return true end
+        for _, a in ipairs({ "DisplayName", "Name", "Type", "Class", "UnitType" }) do
+            if hasKeyword(replicator:GetAttribute(a), SPECIAL_KEYWORDS) then return true end
+        end
+    end
+    return false
+end
+
+-- ============================================================
+-- NPC REPLICATOR LOOKUP
+-- ============================================================
+local function getNPCFromFolder(folder)
+    if NPCReplicator and folder then
+        local ok, r = pcall(NPCReplicator.GetNPCFromFolder, folder)
+        if ok and r then return r end
+    end
+    return nil
+end
+
+local function getNPCFromModel(model)
+    if NPCReplicator and model then
+        local ok, r = pcall(NPCReplicator.GetNPCFromModel, model)
+        if ok and r then return r end
+    end
+    return nil
+end
+
+local function resolveNPC(model, replicator)
+    if replicator then
+        local npc = getNPCFromFolder(replicator)
+        if npc then return npc, replicator end
+    end
+    local npc = getNPCFromModel(model)
+    if not npc then return nil, replicator end
+    local fp = npc.FolderPointer
+    local outRep = replicator
+    if fp and fp:IsA("ObjectValue") then outRep = fp.Value or outRep end
+    return npc, outRep
+end
+
+local function findReplicatorForModel(model)
+    if not model then return nil end
+    local npc = getNPCFromModel(model)
+    if npc and npc.FolderPointer and npc.FolderPointer:IsA("ObjectValue") then
+        return npc.FolderPointer.Value
+    end
+    local rp = model:FindFirstChild("RootPointer")
+    if rp and rp:IsA("ObjectValue") and rp.Value then return rp.Value end
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        local hrpRP = hrp:FindFirstChild("RootPointer")
+        if hrpRP and hrpRP:IsA("ObjectValue") and hrpRP.Value then return hrpRP.Value end
+    end
+    local sr = ReplicatedStorage:FindFirstChild("StateReplicators")
+    local npcRep = sr and sr:FindFirstChild("NPCReplicator")
+    if npcRep then
+        local direct = npcRep:FindFirstChild(model.Name)
+        if direct then return direct end
+        local norm = normalizeName(model.Name)
+        local best, bestLen = nil, -1
+        for _, child in ipairs(npcRep:GetChildren()) do
+            local cn = normalizeName(child.Name)
+            if cn ~= "" and cn == norm then return child end
+            if cn ~= "" and norm ~= ""
+                and (string.find(cn, norm, 1, true) or string.find(norm, cn, 1, true)) then
+                local l = math.min(#cn, #norm)
+                if l > bestLen then best, bestLen = child, l end
+            end
+        end
+        if best then return best end
+    end
+    return nil
+end
+
+-- ============================================================
+-- HP READING HELPERS
+-- ============================================================
+local function readHPFromNPC(humanoid)
+    if not humanoid then return 0, 0, -1, 0, 0 end
+    if humanoid.NoHealth == true then
+        return 0,
+            tonumber(humanoid.Shield) or 0,
+            tonumber(humanoid.PathDistance) or -1,
+            tonumber(humanoid.Defense) or 0,
+            tonumber(humanoid.MaxHealth) or 0
+    end
+    return tonumber(humanoid.Health) or 0,
+        tonumber(humanoid.Shield) or 0,
+        tonumber(humanoid.PathDistance) or -1,
+        tonumber(humanoid.Defense) or 0,
+        tonumber(humanoid.MaxHealth) or 0
+end
+
+local function readHPFromReplicator(rep)
+    if not rep or rep:GetAttribute("NoHealth") == true then return 0, 0, -1, 0, 0 end
+    local hp    = readNumeric(rep, HEALTH_NAMES, false) or readNumeric(rep, HEALTH_NAMES, true) or 0
+    local shield = readNumeric(rep, {"Shield", "Armor"}, false)
+                or readNumeric(rep, {"Shield", "Armor"}, true) or 0
+    local def    = readNumeric(rep, {"Defense", "DamageReduction", "Resist"}, false) or 0
+    local path   = readNumeric(rep, {"PathDistance", "DistanceAlongPath", "Distance", "Dist"}, false)
+                or readNumeric(rep, {"PathDistance", "DistanceAlongPath", "Distance", "Dist"}, true) or -1
+    local maxhp  = readNumeric(rep, MAX_HEALTH_NAMES, false)
+                or readNumeric(rep, MAX_HEALTH_NAMES, true) or 0
+    return hp, shield, path, def, maxhp
+end
+
+local function readHPFromModel(model)
+    if not model or model:GetAttribute("NoHealth") == true then return 0, 0, -1, 0, 0 end
+    local hp     = readNumeric(model, HEALTH_NAMES, false) or readNumeric(model, HEALTH_NAMES, true)
+    local shield = readNumeric(model, {"Shield", "Armor"}, false)
+                or readNumeric(model, {"Shield", "Armor"}, true) or 0
+    local def    = readNumeric(model, {"Defense", "DamageReduction", "Resist"}, false) or 0
+    local path   = readNumeric(model, {"PathDistance", "DistanceAlongPath", "Distance", "Dist"}, false)
+                or readNumeric(model, {"PathDistance", "DistanceAlongPath", "Distance", "Dist"}, true)
+    local maxhp  = readNumeric(model, MAX_HEALTH_NAMES, false)
+                or readNumeric(model, MAX_HEALTH_NAMES, true) or 0
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health > 0 and (not hp or hp <= 0) then hp = humanoid.Health end
+    if humanoid and humanoid.MaxHealth > 0 then maxhp = math.max(maxhp, humanoid.MaxHealth) end
+    local primary = findModelRootPart(model)
+    if primary then
+        if not hp or hp <= 0 then
+            local v = readNumeric(primary, HEALTH_NAMES, false)
+            if v and v > 0 then hp = v end
+        end
+        if not path or path <= -1 then
+            path = readNumeric(primary, {"PathDistance", "DistanceAlongPath", "Distance", "Dist"}, false) or path
+        end
+    end
+    return hp or 0, shield, path or -1, def, maxhp
+end
+
+local function readHP(model, rep)
+    local npc, resolvedRep = resolveNPC(model, rep or findReplicatorForModel(model))
+    if npc and npc.Health ~= nil and tonumber(npc.Health) <= 0 and npc.NoHealth ~= true then
+        return 0, 0, -1, 0, resolvedRep, npc, 0
+    end
+    local hp, shield, path, def, maxhp = readHPFromNPC(npc)
+    if hp <= 0 then
+        local h2, s2, p2, d2, m2 = readHPFromReplicator(resolvedRep)
+        hp, shield, path, def, maxhp = h2, s2, p2, d2, math.max(maxhp, m2 or 0)
+    end
+    if hp <= 0 then
+        local h3, s3, p3, d3, m3 = readHPFromModel(model)
+        if h3 > 0 then
+            hp, shield, def = h3, s3, d3
+            if path <= -1 and p3 > -1 then path = p3 end
+        end
+        maxhp = math.max(maxhp, m3 or 0)
+    end
+    if maxhp <= 0 then maxhp = hp + shield end
+    return hp, shield, path, def, resolvedRep, npc, maxhp
+end
+
+-- ============================================================
+-- LEAD / INVINCIBLE STATUS
+-- ============================================================
+local function isLeadStatus(model)
+    if not model then return false end
+    local se = model:FindFirstChild("StatusEffects")
+    return se ~= nil and se:GetAttribute("Lead") ~= nil
+end
+
+local function isInvincible(model, rep)
+    if rep and rep:FindFirstChild("Heal") then return false end
+    if not model then return false end
+    local se = model:FindFirstChild("StatusEffects")
+    return se ~= nil and se:GetAttribute("Invincible") ~= nil
+end
+
+-- ============================================================
+-- TOWER RANGE CALC
+-- ============================================================
+local function getTowerRange(towerRep)
+    if not towerRep then return nil end
+    local range
+    for _, k in ipairs({ "Range", "MaxRange", "AttackRange", "Radius" }) do
+        local v = towerRep:GetAttribute(k)
+        if type(v) ~= "number" then
+            local c = towerRep:FindFirstChild(k)
+            if c and c:IsA("NumberValue") then v = c.Value end
+        end
+        if type(v) == "number" and v > 0 then range = math.max(range or 0, v) end
+    end
+    if not range then return nil end
+
+    local buff = towerRep:GetAttribute("RangeBuff")
+    if type(buff) ~= "number" then
+        local c = towerRep:FindFirstChild("RangeBuff")
+        if c and c:IsA("NumberValue") then buff = c.Value end
+    end
+    if type(buff) == "number" and buff > 0 then
+        if buff <= 1 then range *= 1 + buff
+        elseif buff <= 100 then range *= 1 + buff / 100
+        else range += buff end
+    end
+    return range
+end
+
+-- ============================================================
+-- TARGET SCORING (normalized progress / hp)
+-- ============================================================
+local function scoreTargets(list)
+    local minPath, maxPath, minDist, maxDist, maxHP = math.huge, -math.huge, math.huge, -math.huge, 1
+    for _, t in ipairs(list) do
+        if t.Path and t.Path > -1 then
+            if t.Path < minPath then minPath = t.Path end
+            if t.Path > maxPath then maxPath = t.Path end
+        end
+        if t.DistToBase < minDist then minDist = t.DistToBase end
+        if t.DistToBase > maxDist then maxDist = t.DistToBase end
+        if t.HP > maxHP then maxHP = t.HP end
+    end
+    local hasSpan = minPath ~= math.huge and maxPath > minPath
+    local distSpan = (maxDist > minDist) and (maxDist - minDist) or 1
+    local hpLog = math.log(maxHP + 1)
+    if hpLog <= 0 then hpLog = 1 end
+    for _, t in ipairs(list) do
+        local progress
+        if hasSpan and t.Path and t.Path > -1 then
+            progress = (t.Path - minPath) / (maxPath - minPath)
+        elseif t.Path and t.Path > -1 then
+            progress = 0.5
+        else
+            progress = 1 - (t.DistToBase - minDist) / distSpan
+        end
+        t.Progress = math.clamp(progress, 0, 1)
+        t.HPFactor = math.clamp(math.log((t.HP or 0) + 1) / hpLog, 0, 1)
+    end
+end
+
+-- ============================================================
+-- TARGET SCAN
+-- ============================================================
+local function scanTargets(towerModel)
+    local targets, seen, scanPool = {}, {}, {}
+    local config  = getgenv().config
+    local hasFrostSpirit = false
+
+    local sr = ReplicatedStorage:FindFirstChild("StateReplicators")
+    if sr then
+        for _, child in ipairs(sr:GetChildren()) do
+            if child.Name == "NPCReplicator" then
+                local attr = child:GetAttribute("Name")
+                          or child:GetAttribute("DisplayName")
+                          or child:GetAttribute("Type")
+                if type(attr) == "string"
+                    and string.find(string.lower(attr), "frost spirit", 1, true) then
+                    hasFrostSpirit = true
+                    break
+                end
+            end
+        end
+    end
+
+    local basePos = getPathEndPosition()
+    local towerPos = towerModel
+        and towerModel:FindFirstChild("HumanoidRootPart")
+        and towerModel.HumanoidRootPart.Position
+        or Workspace.CurrentCamera.CFrame.Position
+
+    local leadDetection = false
+    local towerRange
+    if towerModel then
+        local tr = towerModel:FindFirstChild("TowerReplicator")
+        if tr then
+            local se = tr:FindFirstChild("StatusEffects")
+            if se and se:GetAttribute("LeadDetection") ~= nil then leadDetection = true end
+            towerRange = getTowerRange(tr)
+        end
+    end
+
+    local pad          = tonumber(config.rangePadding) or 3
+    local unlimited    = config.unlimitedRange == true
+    local npcsFolder   = Workspace:FindFirstChild("NPCs")
+
+    local function considerModel(model)
+        if not model or not model:IsA("Model") then return end
+        if seen[model] then return end
+        local cached = modelCache[model]
+        if cached == "IGNORE" and hasFrostSpirit then return end
+
+        if not cached then
+            local lower = string.lower(model.Name)
+            if (string.find(lower, "crystal") and hasFrostSpirit)
+                or (string.find(lower, "beacon") and hasFrostSpirit)
+                or (string.find(lower, "pylon") and hasFrostSpirit) then
+                modelCache[model] = "IGNORE"
+                return
+            end
+            local primary = findModelRootPart(model)
+            if not primary then return end
+            local rootPtr = model:FindFirstChild("RootPointer")
+            local repVal = rootPtr and rootPtr.Value or nil
+            cached = { HRP = primary, Rep = repVal }
+            modelCache[model] = cached
+            if primary and primary.Name ~= "Hitbox" then
+                local hb = model:FindFirstChild("Hitbox")
+                if hb and hb:IsA("BasePart") then
+                    cached.HRP = hb
+                    primary = hb
+                end
+            end
+            local dist = (primary.Position - towerPos).Magnitude
+            if not unlimited and towerRange and towerRange + pad + 5 < dist then return end
+            local hp = model:GetAttribute("Health")
+                    or (cached.Rep and cached.Rep:GetAttribute("Health"))
+                    or 1
+            if tonumber(hp) <= 0 then return end
+            local path = model:GetAttribute("PathDistance")
+                      or (cached.Rep and cached.Rep:GetAttribute("PathDistance"))
+                      or -1
+            table.insert(scanPool, {
+                Model = model,
+                Rep   = cached.Rep,
+                Path  = tonumber(path) or -1,
+                HP    = tonumber(hp) or 1,
+                Dist  = dist,
+            })
+            seen[model] = true
+            return
+        end
+
+        if cached == "IGNORE" then
+            local lower = string.lower(model.Name)
+            if (string.find(lower, "crystal") and hasFrostSpirit)
+                or (string.find(lower, "beacon") and hasFrostSpirit)
+                or (string.find(lower, "pylon") and hasFrostSpirit) then
+                modelCache[model] = "IGNORE"
+                return
+            end
+            local primary = findModelRootPart(model)
+            if not primary then return end
+            local rootPtr = model:FindFirstChild("RootPointer")
+            cached = { HRP = primary, Rep = rootPtr and rootPtr.Value or nil }
+            modelCache[model] = cached
+            if primary and primary.Name ~= "Hitbox" then
+                local hb = model:FindFirstChild("Hitbox")
+                if hb and hb:IsA("BasePart") then
+                    cached.HRP = hb
+                    primary = hb
+                end
+            end
+            local dist = (primary.Position - towerPos).Magnitude
+            if not unlimited and towerRange and towerRange + pad + 5 < dist then return end
+            local hp = model:GetAttribute("Health")
+                    or (cached.Rep and cached.Rep:GetAttribute("Health"))
+                    or 1
+            if tonumber(hp) <= 0 then return end
+            local path = model:GetAttribute("PathDistance")
+                      or (cached.Rep and cached.Rep:GetAttribute("PathDistance"))
+                      or -1
+            table.insert(scanPool, {
+                Model = model,
+                Rep   = cached.Rep,
+                Path  = tonumber(path) or -1,
+                HP    = tonumber(hp) or 1,
+                Dist  = dist,
+            })
+            seen[model] = true
+            return
+        end
+
+        local hrp = cached.HRP
+        if hrp and hrp.Name ~= "Hitbox" then
+            local hb = model:FindFirstChild("Hitbox")
+            if hb and hb:IsA("BasePart") then
+                cached.HRP = hb
+                hrp = hb
+            end
+        end
+        local rep = cached.Rep
+        local dist = (hrp.Position - towerPos).Magnitude
+        if not unlimited and towerRange and towerRange + pad + 5 < dist then return end
+        local hp = model:GetAttribute("Health")
+                or (rep and rep:GetAttribute("Health"))
+                or 1
+        if tonumber(hp) <= 0 then return end
+
+        table.insert(scanPool, {
+            Model = model,
+            Rep   = rep,
+            Path  = tonumber(model:GetAttribute("PathDistance")
+                          or (rep and rep:GetAttribute("PathDistance"))
+                          or -1) or -1,
+            HP    = tonumber(hp) or 1,
+            Dist  = dist,
+        })
+        seen[model] = true
+    end
+
+    local function recurse(container)
+        for _, child in ipairs(container:GetChildren()) do
+            if child:IsA("Folder") then
+                recurse(child)
+            elseif child:IsA("Model") then
+                if not (npcsFolder and child.Parent == npcsFolder
+                    and (child.Name == "Red" or child.Name == "Blue")) then
+                    considerModel(child)
+                end
+            end
+        end
+    end
+
+    local roots = { Workspace:FindFirstChild("NPCs"), Workspace:FindFirstChild("Enemies") }
+    for _, root in ipairs(roots) do if root then recurse(root) end end
+
+    local sr2 = ReplicatedStorage:FindFirstChild("StateReplicators")
+    local npcRep = sr2 and sr2:FindFirstChild("NPCReplicator")
+    if npcRep then
+        for _, child in ipairs(npcRep:GetChildren()) do
+            if child:GetAttribute("NoHealth") ~= true then
+                local inst = Workspace:FindFirstChild(child.Name, true)
+                if inst and inst:IsA("Model") then considerModel(inst) end
+            end
+        end
+    end
+
+    if config.mode == "First" then
+        table.sort(scanPool, function(a, b) return a.Path > b.Path end)
+    elseif config.mode == "Strongest" then
+        table.sort(scanPool, function(a, b) return a.HP > b.HP end)
+    elseif config.mode == "Close" then
+        table.sort(scanPool, function(a, b) return a.Dist < b.Dist end)
+    end
+
+    table.clear(seen)
+
+    local function fullInfo(model, rep)
+        local hp, shield, path, def, r2, humanoid, maxhp = readHP(model, rep)
+        if humanoid and humanoid.Health ~= nil
+            and tonumber(humanoid.Health) <= 0
+            and humanoid.NoHealth ~= true then
+            return
+        end
+        local mdl = humanoid and humanoid.Model and humanoid.Model.Parent
+                    and humanoid.Model or model
+        if seen[mdl] then return end
+
+        local primary = humanoid
+            and humanoid.Model
+            and humanoid.Model.PrimaryPart
+            and humanoid.Model.PrimaryPart:IsA("BasePart")
+            and humanoid.Model.PrimaryPart
+            or findModelRootPart(mdl)
+
+        if not primary then
+            local ok, pivot = pcall(function() return mdl:GetPivot() end)
+            if not ok or not pivot then return end
+            local pos = pivot.Position
+            if isIceBeacon(mdl, r2) and hasFrostSpirit then return end
+            local special = isSpecialUnit(mdl, r2)
+            if hp > 0 then
+                if r2 and r2:GetAttribute("Reverse") == true then return end
+                local blocked = false
+                if not leadDetection and not special then blocked = isLeadStatus(r2) end
+                if isInvincible(r2, mdl) then blocked = true end
+                if not blocked then
+                    local dist = (pos - towerPos).Magnitude
+                    if not unlimited and towerRange and towerRange + pad < dist then return end
+                    local effHP = hp + shield
+                    local maxEff = math.max(effHP, (maxhp or 0) + shield)
+                    seen[mdl] = true
+                    table.insert(targets, {
+                        Model      = mdl,
+                        Replicator = r2,
+                        NPC        = humanoid,
+                        HRP        = primary,
+                        PivotPos   = pos,
+                        HP         = effHP,
+                        MaxHP      = maxEff,
+                        Path       = path,
+                        Defense    = def,
+                        IsSpecial  = special,
+                        DistToBase = (pos - basePos).Magnitude,
+                        DistToTower = dist,
+                        Offset     = humanoid and humanoid.PathOffset or 0,
+                    })
+                end
+            end
+            return
+        end
+
+        local pos = primary.Position
+        if isIceBeacon(mdl, r2) and hasFrostSpirit then return end
+        local special = isSpecialUnit(mdl, r2)
+        if hp > 0 then
+            if r2 and r2:GetAttribute("Reverse") == true then return end
+            local blocked = false
+            if not leadDetection and not special then blocked = isLeadStatus(r2) end
+            if isInvincible(r2, mdl) then blocked = true end
+            if not blocked then
+                local dist = (pos - towerPos).Magnitude
+                if not unlimited and towerRange and towerRange + pad < dist then return end
+                local effHP = hp + shield
+                local maxEff = math.max(effHP, (maxhp or 0) + shield)
+                seen[mdl] = true
+                table.insert(targets, {
+                    Model      = mdl,
+                    Replicator = r2,
+                    NPC        = humanoid,
+                    HRP        = primary,
+                    PivotPos   = pos,
+                    HP         = effHP,
+                    MaxHP      = maxEff,
+                    Path       = path,
+                    Defense    = def,
+                    IsSpecial  = special,
+                    DistToBase = (pos - basePos).Magnitude,
+                    DistToTower = dist,
+                    Offset     = humanoid and humanoid.PathOffset or 0,
+                })
+            end
+        end
+    end
+
+    local cap = tonumber(config.maxMultiTargets) or 5
+    for i = 1, math.min(#scanPool, cap * 2) do
+        fullInfo(scanPool[i].Model, scanPool[i].Rep)
+    end
+
+    if #targets > 0 then
+        scoreTargets(targets)
+        if getgenv().config.mode == "First" then
+            table.sort(targets, function(a, b)
+                if getgenv().config.specialTargetPriority and a.IsSpecial ~= b.IsSpecial then
+                    return a.IsSpecial == true
+                end
+                if a.Path > -1 and b.Path > -1 then return a.Path > b.Path end
+                return a.DistToBase < b.DistToBase
+            end)
+        elseif getgenv().config.mode == "Strongest" then
+            local wPath = tonumber(config.strongModePathWeight) or 1.6
+            local wHP   = tonumber(config.strongModeHpWeight) or 0.65
+            local thr   = tonumber(config.nearEndProgressThreshold) or 0.8
+            local bonus = tonumber(config.nearEndForceBonus) or 2.5
+
+            local function score(t)
+                local s = (t.Progress or 0) * wPath + (t.HPFactor or 0) * wHP
+                if config.nearEndPriority and (t.Progress or 0) >= thr then
+                    s = s + bonus + (t.Progress or 0) - thr
+                end
+                return s
+            end
+
+            table.sort(targets, function(a, b)
+                if getgenv().config.specialTargetPriority and a.IsSpecial ~= b.IsSpecial then
+                    return a.IsSpecial == true
+                end
+                local sa, sb = score(a), score(b)
+                if math.abs(sa - sb) > 0.01 then return sa > sb end
+                return a.HP > b.HP
+            end)
+        elseif getgenv().config.mode == "Close" then
+            table.sort(targets, function(a, b)
+                if getgenv().config.specialTargetPriority and a.IsSpecial ~= b.IsSpecial then
+                    return a.IsSpecial == true
+                end
+                return a.DistToTower < b.DistToTower
+            end)
+        end
+    end
+
+    drawHighlights(targets)
+    return targets
+end
+
+-- ============================================================
+-- TOWER HOOK
+-- ============================================================
+getgenv().StartHooks = function(towerModel)
+    if getgenv().RunningTowers[towerModel] then return end
+    local ok, err = pcall(function()
+        local towerRep = towerModel:WaitForChild("TowerReplicator", 5)
+        local network  = ReplicatedStorage:WaitForChild("Network")
+        local gatling  = network:WaitForChild("GatlingGun")
+        local aimRepl  = gatling:WaitForChild("URE:ReplicateAimPosition")
+        local reloadEv = gatling:WaitForChild("RE:Reload")
+        local fireEv   = gatling:FindFirstChild("RE:Fire") or gatling:FindFirstChild("Fire")
+        local hitEv    = gatling:FindFirstChild("RE:BulletHit")
+
+        if hitEv and hitEv:IsA("RemoteEvent") and not getgenv().BulletHitCleaner then
+            getgenv().BulletHitCleaner = hitEv.OnClientEvent:Connect(function() end)
+        end
+
+        local thread = task.spawn(function()
+            local idle = true
+            local lastScan = 0
+            local targets = {}
+            local lastAimPos = Vector3.new()
+            local lastFPS = 0
+            local lastReload = 0
+
+            while true do
+                local config = getgenv().config
+                local interval = 1 / math.max(1, tonumber(config.baseFireRate) or 100)
+                if not config.autofire then
+                    task.wait(interval)
+                    continue
+                end
+
+                if not (towerRep and towerRep.Parent) then break end
+
+                local fps = towerRep:GetAttribute("FPS")
+                if fps ~= true and os.clock() - lastFPS > 0.2 then
+                    lastFPS = os.clock()
+                    task.spawn(function()
+                        pcall(function()
+                            ReplicatedStorage:WaitForChild("RemoteFunction")
+                                :InvokeServer("Troops", "Abilities", "Activate",
+                                    { Troop = towerModel, Name = "FPS", Data = { enabled = true } })
+                        end)
+                    end)
+                end
+
+                local ammo = towerRep:GetAttribute("Ammo") or 0
+                local reloading = towerRep:GetAttribute("Reloading") == true
+
+                if ammo <= 0 then
+                    if not reloading and os.clock() - lastReload > 1.5 then
+                        local othersOk = true
+                        local towersFolder = Workspace:FindFirstChild("Towers")
+                        if towersFolder then
+                            for _, t in ipairs(towersFolder:GetChildren()) do
+                                local tr = t:FindFirstChild("TowerReplicator")
+                                if tr
+                                    and string.find(string.lower(tr:GetAttribute("Name") or ""), "gatling")
+                                    and (tr:GetAttribute("Ammo") or 0) > 0 then
+                                    othersOk = false
+                                    break
+                                end
+                            end
+                        end
+                        if othersOk then
+                            pcall(function() reloadEv:FireServer() end)
+                            lastReload = os.clock()
+                        end
+                    end
+                    if not idle then idle = true; drawHighlights({}) end
+                else
+                    if not reloading and fps == true then
+                        local maxTargets = tonumber(config.maxMultiTargets) or 5
+                        local now = os.clock()
+                        if now - lastScan > 0.01 or #targets == 0 then
+                            local scanned = scanTargets(towerModel)
+                            targets = {}
+                            for i = 1, math.min(#scanned, maxTargets) do
+                                table.insert(targets, scanned[i])
+                            end
+                            lastScan = now
+                        end
+
+                        if #targets > 0 then
+                            idle = false
+                            local damage = towerRep:GetAttribute("Damage") or 5
+                            local processed = 0
+                            local surviving = {}
+
+                            local gatlingCount = 0
+                            local towersFolder = Workspace:FindFirstChild("Towers")
+                            if towersFolder then
+                                for _, t in ipairs(towersFolder:GetChildren()) do
+                                    local tr = t:FindFirstChild("TowerReplicator")
+                                    if tr and string.find(string.lower(tr:GetAttribute("Name") or ""), "gatling") then
+                                        gatlingCount += 1
+                                    end
+                                end
+                            end
+                            local perTarget = 5
+                            if gatlingCount <= 1 then perTarget = 20
+                            elseif gatlingCount == 2 then perTarget = 10 end
+
+                            for i = 1, #targets do
+                                if ammo <= 0 then break end
+                                if processed >= maxTargets then break end
+                                local t = targets[i]
+                                if t.NPC and t.NPC.Health ~= nil
+                                    and tonumber(t.NPC.Health) <= 0
+                                    and t.NPC.NoHealth ~= true then
+                                    -- dead, skip
+                                else
+                                    local hp, shield = readHP(t.Model, t.Replicator)
+                                    local effective = (hp or 0) + (shield or 0) - getRecentDamage(t.Model)
+                                    if effective > 0 then
+                                        table.insert(surviving, t)
+                                        local vel = t.HRP.AssemblyLinearVelocity
+                                        local dir = vel.Magnitude > 0.5 and vel.Unit or t.HRP.CFrame.LookVector
+                                        local right = dir:Cross(Vector3.new(0, 1, 0))
+                                        local side  = right.Magnitude > 0.01 and right.Unit or t.HRP.CFrame.RightVector
+                                        local aimH  = tonumber(config.aimHeightOffset) or 1.2
+                                        local aimPos = t.Model:GetPivot().Position
+                                            + Vector3.new(0, aimH, 0)
+                                            + side * t.Offset
+                                        local toTower = aimPos - towerModel:GetPivot().Position + Vector3.new(0, 3, 0)
+                                        if toTower.Magnitude > 0 then aimPos += toTower.Unit * 10 end
+
+                                        local shotsNeeded = math.ceil(effective / damage)
+                                        local shots = math.min(shotsNeeded, math.clamp(shotsNeeded, 1, perTarget), ammo)
+                                        if shots > 0 then
+                                            if aimRepl and (lastAimPos - aimPos).Magnitude > 0.5 then
+                                                pcall(function() aimRepl:FireServer(aimPos) end)
+                                                lastAimPos = aimPos
+                                            end
+                                            local sync = Workspace:GetAttribute("Sync") or 0
+                                            local serverNow = Workspace:GetServerTimeNow()
+                                            local fired = 0
+                                            for _ = 1, shots do
+                                                if (towerRep:GetAttribute("Ammo") or 0) > 0 then
+                                                    if fireEv then
+                                                        pcall(function() fireEv:FireServer(aimPos, sync, serverNow) end)
+                                                    end
+                                                    fired += 1
+                                                else
+                                                    break
+                                                end
+                                            end
+                                            ammo -= fired
+                                            processed += 1
+                                            if config.autoCaliber then
+                                                addDamage(t.Model, damage * fired)
+                                            end
+                                            spawnBulletLine(towerModel, towerRep, aimPos)
+                                        end
+                                    end
+                                end
+                            end
+
+                            targets = surviving
+                        else
+                            if not idle then idle = true; drawHighlights({}) end
+                            interval = 0.1
+                        end
+                    else
+                        if not idle then idle = true; drawHighlights({}) end
+                        interval = 0.1
+                    end
+                end
+
+                task.wait(interval)
+            end
+        end)
+
+        getgenv().RunningTowers[towerModel] = thread
+    end)
+    if not ok then warn("Hook Error: " .. tostring(err)) end
+end
+
+-- ============================================================
+-- HOOK EXISTING + FUTURE GATLING TOWERS
+-- ============================================================
+local towersFolder = Workspace:WaitForChild("Towers")
+local function hookTowerIfMine(tower)
+    task.spawn(function()
+        local tr = tower:WaitForChild("TowerReplicator", 10)
+        if not tr then return end
+        if string.find(string.lower(tr:GetAttribute("Name") or ""), "gatling")
+            and tr:GetAttribute("OwnerId") == LocalPlayer.UserId then
+            getgenv().StartHooks(tower)
+        end
+    end)
+end
+towersFolder.ChildAdded:Connect(hookTowerIfMine)
+for _, child in pairs(towersFolder:GetChildren()) do hookTowerIfMine(child) end
+
+-- ============================================================
+-- HITSOUND CONTROL
+-- ============================================================
+local SoundService = game:GetService("SoundService")
+local HITSOUND_ID = "74643671307263"
+
+local function handleHitSound(sound)
+    if not (sound:IsA("Sound") and string.find(tostring(sound.SoundId), HITSOUND_ID)) then return end
+    local custom = string.match(tostring(getgenv().config.customHitSoundId or ""), "%d+") or ""
+    local vol = (getgenv().config.hitSoundsVolume or 0) / 100
+
+    if custom ~= "" and custom ~= HITSOUND_ID then
+        sound.Volume = 0
+        pcall(function()
+            sound:GetPropertyChangedSignal("Volume"):Connect(function()
+                if sound.Volume > 0 then sound.Volume = 0 end
+            end)
+        end)
+        if vol > 0 then
+            local s = Instance.new("Sound")
+            s.SoundId = "rbxassetid://" .. custom
+            s.Volume = vol
+            s.Parent = SoundService
+            s:Play()
+            s.Ended:Once(function() s:Destroy() end)
+        end
+    else
+        sound.Volume = vol
+        pcall(function()
+            sound:GetPropertyChangedSignal("Volume"):Connect(function()
+                local want = (getgenv().config.hitSoundsVolume or 0) / 100
+                if sound.Volume ~= want then sound.Volume = want end
+            end)
+        end)
+    end
+end
+
+Workspace.DescendantAdded:Connect(handleHitSound)
+SoundService.DescendantAdded:Connect(handleHitSound)
+for _, d in ipairs(Workspace:GetDescendants()) do pcall(handleHitSound, d) end
+for _, d in ipairs(SoundService:GetDescendants()) do pcall(handleHitSound, d) end
+
+-- ============================================================
+-- RAINBOW ESP LOOP
+-- ============================================================
+task.spawn(function()
+    while true do
+        task.wait(0.03)
+        if getgenv().config.rainbowESP then
+            local folder = Workspace.CurrentCamera:FindFirstChild("Railgun_Highlights")
+            if folder then
+                local c = Color3.fromHSV(tick() * 0.25 % 1, 1, 1)
+                for _, child in ipairs(folder:GetChildren()) do
+                    if child:IsA("Highlight") then
+                        child.FillColor = c
+                        child.OutlineColor = c
+                    end
+                end
+            end
+        end
+    end
+end)
