@@ -1229,7 +1229,7 @@ Strategies:Toggle({
 local Logger = Window:Tab({Title = "Logger", Icon = "terminal"})
 Logger = Logger:CreateLogger({Title = "STRATEGY LOGGER:", Size = UDim2.new(0, 330, 0, 300)})
 
-local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Sources/Recorder.lua"))()
+local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/SigmaTds/refs/heads/main/Recorder"))()
 RecorderInit({Window = Window, ReplicatedStorage = ReplicatedStorage, LocalPlayer = LocalPlayer, HttpService = HttpService, GameState = GameState, workspace = workspace})
 
 local Settings = Window:Tab({Title = "Settings", Icon = "settings"})
