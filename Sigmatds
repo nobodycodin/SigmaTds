@@ -56,6 +56,7 @@ local DJ = nil
 local EasyModeRunning = false
 local LastVotedMatch = nil
 local VoteDebounce = false
+local StarCannonRunning = false
 
 local AutoUpgradeRunning = false
 local LastAutoUpgradeNotif = 0
@@ -138,6 +139,7 @@ local DefaultSettings = {
     SellFarmsWave = 1, WebhookURL = "", PickupMethod = "Pathfinding", StreamerMode = false,
     HideUsername = true, StreamerName = "", tagName = "None", Modifiers = {},
     AutoUpgradeEnabled = false, AutoUpgradeTower = "None", AutoUpgradeStrategy = "None",
+    AutoStarCannon = false,
 }
 
 local TimeScaleValues = {0.5, 1, 1.5, 2}
@@ -810,6 +812,46 @@ local function StartAutoUpgrade()
     end)
 end
 
+-- ============================================================
+-- STAR CANNON AUTO-SHOT
+-- Fires StarCannonAbility when Ammo >= MaxAmmo every 1s
+-- ============================================================
+local function StartAutoStarCannon()
+    if StarCannonRunning or not Globals.AutoStarCannon then return end
+    StarCannonRunning = true
+    task.spawn(function()
+        while Globals.AutoStarCannon do
+            if GameState == "GAME" then
+                local TowersFolder = workspace:FindFirstChild("Towers")
+                if TowersFolder then
+                    for _, towerModel in ipairs(TowersFolder:GetChildren()) do
+                        local rep = towerModel:FindFirstChild("TowerReplicator")
+                        if rep
+                            and rep:GetAttribute("Name") == "Star Cannon"
+                            and rep:GetAttribute("OwnerId") == LocalPlayer.UserId then
+                            local current = rep:GetAttribute("Ammo")
+                            local max = rep:GetAttribute("MaxAmmo")
+                            if type(current) == "number" and type(max) == "number" and current >= max then
+                                pcall(function()
+                                    RemoteFunc:InvokeServer("Troops", "Abilities", "Activate", {
+                                        Troop = towerModel,
+                                        Name = "StarCannonAbility",
+                                        Data = {}
+                                    })
+                                end)
+                                Logger:Log(string.format("Star Cannon full (%d/%d) — shot fired.", current, max))
+                            end
+                        end
+                    end
+                end
+            end
+            task.wait(1)
+        end
+        StarCannonRunning = false
+    end)
+end
+-- ============================================================
+
 local Automation = Window:Tab({Title = "Automation", Icon = "bot"})
 Automation:Section({Title = "Match Progression"})
 Automation:Toggle({Title = "Auto Lobby (Win) / Restart (Loss)", Desc = "Returns to lobby on win, restarts internally on loss", Value = Globals.AutoRejoin, Callback = function(v) SetSetting("AutoRejoin", v) end})
@@ -838,6 +880,15 @@ Automation:Toggle({Title = "Auto Chain", Desc = "Chains Commander Ability", Valu
 Automation:Toggle({Title = "Support Caravan", Desc = "Uses Support Caravan", Value = Globals.SupportCaravan, Callback = function(v) SetSetting("SupportCaravan", v) end})
 Automation:Toggle({Title = "Auto DJ Booth", Desc = "Uses DJ Booth Ability", Value = Globals.AutoDJ, Callback = function(v) SetSetting("AutoDJ", v) end})
 Automation:Toggle({Title = "Auto Necro", Desc = "Uses Necromancer Ability", Value = Globals.AutoNecro, Callback = function(v) SetSetting("AutoNecro", v) end})
+Automation:Toggle({
+    Title = "Auto Star Cannon",
+    Desc = "Fires StarCannonAbility when Star Cannon ammo reaches max (checks every 1s)",
+    Value = Globals.AutoStarCannon or false,
+    Callback = function(v)
+        SetSetting("AutoStarCannon", v)
+        if v then StartAutoStarCannon() end
+    end
+})
 
 Automation:Section({Title = "Unit Spawners"})
 Automation:Toggle({Title = "Enable Path Marker", Desc = "Red = Mercenary, Green = Military", Value = Globals.PathVisuals, Callback = function(v) SetSetting("PathVisuals", v) end})
@@ -1178,7 +1229,7 @@ Strategies:Toggle({
 local Logger = Window:Tab({Title = "Logger", Icon = "terminal"})
 Logger = Logger:CreateLogger({Title = "STRATEGY LOGGER:", Size = UDim2.new(0, 330, 0, 300)})
 
-local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/SigmaTds/refs/heads/main/Recorder"))()
+local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/DuxiiT/auto-strat/refs/heads/main/Sources/Recorder.lua"))()
 RecorderInit({Window = Window, ReplicatedStorage = ReplicatedStorage, LocalPlayer = LocalPlayer, HttpService = HttpService, GameState = GameState, workspace = workspace})
 
 local Settings = Window:Tab({Title = "Settings", Icon = "settings"})
@@ -1294,7 +1345,6 @@ local function GetAllRewards()
     return results
 end
 
--- Loss: restart match in place via Voting/Skip (same server, no lobby teleport, no autoexecute)
 local function RestartMatch()
     Logger:Log("RestartMatch: firing Voting/Skip to restart match in place...")
     local ok, res = pcall(function()
@@ -1309,7 +1359,6 @@ local function RestartMatch()
     task.wait(9e9)
 end
 
--- Win: send back to lobby via SmartTeleportToLobby
 local function WinBackToLobby()
     Logger:Log("Win detected. Sending back to lobby...")
     pcall(function() SmartTeleportToLobby() end)
@@ -1548,7 +1597,13 @@ local function DoSetOption(TObj, OptName, OptVal, ReqWave)
     end
 end
 
--- FIXED: Hologram Tower / towerToClone handling (waits for tower indices, retries, logs)
+-- ============================================================
+-- ABILITY ACTIVATION (Hologram Tower + other ability support)
+-- - Waits for the tower index (idx) to be placed
+-- - Waits for towerToClone / towerTarget indices to exist
+-- - Resolves indices to actual tower models
+-- - Retries until server accepts, logs every attempt
+-- ============================================================
 local function DoActivateAbility(TObj, AbName, AbData, IsLooping)
     if type(AbData) == "boolean" then IsLooping = AbData; AbData = nil end
     AbData = type(AbData) == "table" and AbData or nil
@@ -1826,7 +1881,6 @@ function TDS:SellAll(ReqWave)
     end)
 end
 
--- FIXED: waits for tower index before attempting ability
 function TDS:Ability(idx, name, data, loop)
     while not self.PlacedTowers[idx] do
         Logger:Log("TDS:Ability waiting for tower index " .. tostring(idx) .. " to be placed...")
@@ -1883,7 +1937,7 @@ local function StartAutoGatling()
     task.spawn(function()
         while Globals.AutoGatling do
             if GameState == "GAME" then
-                if not GatlingExecuted then GatlingExecuted = true; task.spawn(function() pcall(function() loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/SigmaTds/refs/heads/main/railgun"))() end) end) end
+                if not GatlingExecuted then GatlingExecuted = true; task.spawn(function() pcall(function() loadstring(game:HttpGet("https://raw.githubusercontent.com/avtryxz/autogutlin/refs/heads/main/autogutlin.lua"))() end) end) end
             else GatlingExecuted = false end
             task.wait(1)
         end
@@ -1902,27 +1956,36 @@ local function StartAutoPremium()
     end)
 end
 
+-- ============================================================
+-- AUTO PICKUPS — collects ANY BasePart inside workspace.Pickups
+-- (and ReplicatedStorage.Assets.ItemPickups as fallback)
+-- No name filtering. Ornament, Bunz, Lorebook, event currency — all
+-- ============================================================
 local function StartAutoPickups()
     if AutoPickupsRunning or not Globals.AutoPickups then return end
     AutoPickupsRunning = true
     task.spawn(function()
         while Globals.AutoPickups do
-            local folder = workspace:FindFirstChild("Pickups")
             local hrp = GetRoot()
-            if folder and hrp then
-                local char = hrp.Parent; local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+            if hrp then
+                local char = hrp.Parent
+                local humanoid = char and char:FindFirstChildOfClass("Humanoid")
                 local function MoveToPos(TargetPos)
                     if not humanoid then return false end
                     local function MoveDirect(pos)
-                        humanoid:MoveTo(pos); local StartT = os.clock()
-                        while os.clock() - StartT < 2 do if not Globals.AutoPickups then return false end; if (hrp.Position - pos).Magnitude < 4 then return true end; task.wait(0.1) end
+                        humanoid:MoveTo(pos)
+                        local StartT = os.clock()
+                        while os.clock() - StartT < 2 do
+                            if not Globals.AutoPickups then return false end
+                            if (hrp.Position - pos).Magnitude < 4 then return true end
+                            task.wait(0.1)
+                        end
                         return (hrp.Position - pos).Magnitude < 4
                     end
                     local path = PathfindingService:CreatePath({AgentRadius = 2, AgentHeight = 6, AgentCanJump = true, AgentJumpHeight = 7, AgentMaxSlope = 45})
                     local ok = pcall(function() path:ComputeAsync(hrp.Position, TargetPos) end)
                     if ok and path.Status == Enum.PathStatus.Success then
-                        local waypoints = path:GetWaypoints()
-                        for _, wp in ipairs(waypoints) do
+                        for _, wp in ipairs(path:GetWaypoints()) do
                             if not Globals.AutoPickups then return false end
                             if wp.Action == Enum.PathWaypointAction.Jump then humanoid.Jump = true end
                             if not MoveDirect(wp.Position) then return false end
@@ -1931,12 +1994,38 @@ local function StartAutoPickups()
                     end
                     return MoveDirect(TargetPos)
                 end
-                for _, item in ipairs(folder:GetChildren()) do
+
+                local candidates = {}
+                local function addFromFolder(folder)
+                    if not folder then return end
+                    for _, item in ipairs(folder:GetChildren()) do
+                        if item:IsA("BasePart") and not IsVoidCharm(item) then
+                            candidates[#candidates + 1] = item
+                        end
+                    end
+                end
+
+                addFromFolder(workspace:FindFirstChild("Pickups"))
+                local assets = ReplicatedStorage:FindFirstChild("Assets")
+                if assets then
+                    addFromFolder(assets:FindFirstChild("ItemPickups"))
+                end
+
+                table.sort(candidates, function(a, b)
+                    return (a.Position - hrp.Position).Magnitude < (b.Position - hrp.Position).Magnitude
+                end)
+
+                for _, item in ipairs(candidates) do
                     if not Globals.AutoPickups then break end
-                    if item:IsA("MeshPart") and (item.Name == "Bunz" or item.Name == "Lorebook" or item.Name == "Ornament") then
-                        if not IsVoidCharm(item) then
-                            if Globals.PickupMethod == "Instant" then hrp.CFrame = item.CFrame * CFrame.new(0, 3, 0); task.wait(0.2); task.wait(0.3)
-                            else MoveToPos(item.Position + Vector3.new(0, 3, 0)); task.wait(0.2); task.wait(0.3) end
+                    if item and item.Parent then
+                        if Globals.PickupMethod == "Instant" then
+                            hrp.CFrame = item.CFrame * CFrame.new(0, 3, 0)
+                            task.wait(0.2)
+                            task.wait(0.3)
+                        else
+                            MoveToPos(item.Position + Vector3.new(0, 3, 0))
+                            task.wait(0.2)
+                            task.wait(0.3)
                         end
                     end
                 end
@@ -1947,7 +2036,7 @@ local function StartAutoPickups()
     end)
 end
 
--- Auto Skip is 0.5s
+-- Auto Skip at 0.5s
 local function StartAutoSkip()
     if AutoSkipRunning or not Globals.AutoSkip then return end
     AutoSkipRunning = true
@@ -2170,6 +2259,7 @@ task.spawn(function()
         if Globals.AutoReady and not AutoReadyRunning then StartAutoReady() end
         if Globals.Easy and not EasyModeRunning then StartEasyMode() end
         if Globals.AutoUpgradeEnabled and not AutoUpgradeRunning then StartAutoUpgrade() end
+        if Globals.AutoStarCannon and not StarCannonRunning then StartAutoStarCannon() end
         task.wait(1)
     end
 end)
