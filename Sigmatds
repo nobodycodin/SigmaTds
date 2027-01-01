@@ -1229,8 +1229,19 @@ Strategies:Toggle({
 local Logger = Window:Tab({Title = "Logger", Icon = "terminal"})
 Logger = Logger:CreateLogger({Title = "STRATEGY LOGGER:", Size = UDim2.new(0, 330, 0, 300)})
 
+-- ============================================================
+-- RECORDER — loads the updated recorder from your new URL
+-- ============================================================
 local RecorderInit = loadstring(game:HttpGet("https://raw.githubusercontent.com/nobodycodin/SigmaTds/refs/heads/main/Recorder"))()
-RecorderInit({Window = Window, ReplicatedStorage = ReplicatedStorage, LocalPlayer = LocalPlayer, HttpService = HttpService, GameState = GameState, workspace = workspace})
+RecorderInit({
+    Window = Window,
+    ReplicatedStorage = ReplicatedStorage,
+    LocalPlayer = LocalPlayer,
+    HttpService = HttpService,
+    GameState = GameState,
+    workspace = workspace
+})
+-- ============================================================
 
 local Settings = Window:Tab({Title = "Settings", Icon = "settings"})
 Settings:Section({Title = "Settings"})
@@ -1599,10 +1610,6 @@ end
 
 -- ============================================================
 -- ABILITY ACTIVATION (Hologram Tower + other ability support)
--- - Waits for the tower index (idx) to be placed
--- - Waits for towerToClone / towerTarget indices to exist
--- - Resolves indices to actual tower models
--- - Retries until server accepts, logs every attempt
 -- ============================================================
 local function DoActivateAbility(TObj, AbName, AbData, IsLooping)
     if type(AbData) == "boolean" then IsLooping = AbData; AbData = nil end
@@ -1958,8 +1965,6 @@ end
 
 -- ============================================================
 -- AUTO PICKUPS — collects ANY BasePart inside workspace.Pickups
--- (and ReplicatedStorage.Assets.ItemPickups as fallback)
--- No name filtering. Ornament, Bunz, Lorebook, event currency — all
 -- ============================================================
 local function StartAutoPickups()
     if AutoPickupsRunning or not Globals.AutoPickups then return end
